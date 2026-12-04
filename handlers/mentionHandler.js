@@ -14,6 +14,8 @@ import { parseAIResponse } from './message/responseParser.js';
 import { sendTextMessage, sendReactions, sendDebugOutput } from './message/messageSender.js';
 import { summarizeYouTubeVideo, validateImageAttachment } from '../services/media/mediaProcessor.js';
 import { recordError, classifyError } from '../utils/errorStore.js';
+import { createTurnFeedback } from '../utils/turnFeedback.js';
+import { formatUserFacingError, BLOCKED_FINISH_REASONS } from '../utils/userFacingErrors.js';
 
 const MAX_TOOL_ITERATIONS = 10;
 
@@ -107,11 +109,54 @@ async function sendResponseDebug(debugMode, channel, message, rawResponse, metad
 // AGENTE
 // ============================================================================
 
+function classifyEmptyResponse(finishReason, model) {
+    const normalizedReason = typeof finishReason === 'string' && finishReason.trim()
+        ? finishReason.trim().toUpperCase()
+        : null;
+
+    if (normalizedReason && BLOCKED_FINISH_REASONS.has(normalizedReason)) {
+        return {
+            category: 'content_blocked',
+            finishReason: normalizedReason,
+            status: null,
+            model: model || null,
+        };
+    }
+
+    if (normalizedReason === 'MAX_TOKENS') {
+        return {
+            category: 'max_tokens',
+            finishReason: normalizedReason,
+            status: null,
+            model: model || null,
+        };
+    }
+
+    return {
+        category: 'empty_response',
+        finishReason: normalizedReason,
+        status: null,
+        model: model || null,
+    };
+}
+
+function isDeliverableText(output) {
+    const text = typeof output?.text_content === 'string' ? output.text_content.trim() : '';
+    return Boolean(text && text !== 'NULL');
+}
+
+function hasDeliverableOutput(parsed) {
+    if (!parsed || !Array.isArray(parsed.messages)) return false;
+    return parsed.messages.some(output =>
+        isDeliverableText(output) || Boolean(output?.attachment) || Boolean(output?.reaction)
+    );
+}
+
 /**
  * Llama al modelo con soporte de tools, iterando hasta que devuelva una respuesta final.
  * @param {Array<Object>} history - Historial de conversación
  * @param {Object} context - Contexto para el system prompt { channel, guild, client }
- * @returns {Promise<{response: string, trace: Array, usage: Object, provider: string, model: string}>}
+ * @returns {Promise<{response: string, failure: Object|null, trace: Array, usage: Object, grounding: Object, provider: string, model: string}>}
  */
 async function callAgent(history, context = {}) {
     const provider = ChatProviderFactory.createProvider();
@@ -135,6 +180,8 @@ async function callAgent(history, context = {}) {
     let finalContent = '';
     let finalProvider = '';
     let finalModel = '';
+    let failure = null;
+    let lastFinishReason = null;
     let iterations = 0;
 
     while (iterations < MAX_TOOL_ITERATIONS) {
@@ -154,6 +201,7 @@ async function callAgent(history, context = {}) {
             });
 
             const { content, toolCalls } = response;
+            lastFinishReason = response.finishReason || null;
 
             if (response.usage) {
                 usage.promptTokens += response.usage.promptTokens || 0;
@@ -184,6 +232,7 @@ async function callAgent(history, context = {}) {
 
             if (!content && (!toolCalls || toolCalls.length === 0)) {
                 console.warn('[Agent] Respuesta vacía y sin tool calls. Cortando el loop.');
+                failure = classifyEmptyResponse(lastFinishReason, response.model || currentModel);
                 break;
             }
 
@@ -193,6 +242,7 @@ async function callAgent(history, context = {}) {
 
             if (!toolCalls || toolCalls.length === 0) {
                 finalContent = content;
+                failure = null;
                 break;
             }
 
@@ -295,8 +345,18 @@ async function callAgent(history, context = {}) {
                 category: 'agent_error',
                 summary: `Unrecoverable error on ${currentModel} (${info.category}): ${info.summary}`
             });
+            failure = {
+                category: info.category,
+                finishReason: null,
+                status: info.status,
+                model: currentModel,
+            };
             break;
         }
+    }
+
+    if (!finalContent && !failure) {
+        failure = classifyEmptyResponse(lastFinishReason, finalModel || primaryModel);
     }
 
     const cacheHitPct = usage.promptTokens > 0
@@ -310,7 +370,7 @@ async function callAgent(history, context = {}) {
         `groundingSources=${grounding.sources.length} groundingFallbacks=${grounding.fallbackCount}`
     );
 
-    return { response: finalContent || '', trace: messages, usage, grounding, provider: finalProvider, model: finalModel };
+    return { response: finalContent || '', failure, trace: messages, usage, grounding, provider: finalProvider, model: finalModel };
 }
 
 /**
@@ -340,23 +400,21 @@ function shouldFallback(error) {
 
 /**
  * Si la mención trae un video de YouTube, lo resume antes de responder.
- * Avisa en el canal porque puede tardar varios segundos.
+ * Avisa en el canal usando el controlador de turnFeedback para mantener un
+ * único aviso temporal limpio por turno.
  * @returns {Promise<string>} Nota para inyectar en el prompt (vacía si no aplica)
  */
-async function resolveVideoContext(message) {
+async function resolveVideoContext(message, feedback, summarizeVideoFn = summarizeYouTubeVideo) {
     const video = extractMedia(message)?.find(m => m.type === 'youtube');
     if (!video) return '';
 
-    const notice = await message.channel.send('👀 **Estoy viendo el video...** dame unos segundos.')
-        .catch(() => null);
+    await feedback?.showNotice('👀 **Estoy viendo el video...** dame unos segundos.');
 
     try {
-        const summary = await summarizeYouTubeVideo(video.url);
-        await notice?.delete().catch(() => { });
+        const summary = await summarizeVideoFn(video.url);
         return `[Resumen automático del video ${video.url}, extraído por el sistema]:\n${summary}`;
     } catch (err) {
         console.error('[Media] No se pudo resumir el video:', err.message);
-        await notice?.edit('⚠️ No pude ver el video, respondo con lo que dice el chat.').catch(() => { });
         return `[El sistema no pudo procesar el video ${video.url}. Dile al usuario que no pudiste verlo.]`;
     }
 }
@@ -422,33 +480,15 @@ async function extractCandidateAttachments(message) {
 /**
  * Responde a una mención directa al bot.
  * @param {import('discord.js').Message} message - Mensaje que mencionó al bot
+ * @param {Object} [options] - Opciones internas/testing (feedbackOptions, summarizeVideo)
  */
-export async function handleMention(message) {
+export async function handleMention(message, options = {}) {
     const channel = message.channel;
     const debugMode = getDebugMode(channel.id);
+    const feedback = createTurnFeedback(channel, options.feedbackOptions);
+    const summarizeVideoFn = options.summarizeVideo || summarizeYouTubeVideo;
 
     console.log(`[Mention] ${message.author?.username} en #${channel.name ?? channel.id}`);
-
-    // Indicador de "escribiendo..." mientras se genera la respuesta
-    channel.sendTyping?.().catch(() => { });
-
-    // Validar y normalizar adjuntos de imagen antes de llamar al agente
-    const candidateAttachments = await extractCandidateAttachments(message);
-    const validImageMedia = [];
-
-    for (const att of candidateAttachments) {
-        const validation = validateImageAttachment(att);
-        if (!validation.valid) {
-            console.warn(`[Mention] Rechazando mención por adjunto inválido: ${validation.error}`);
-            await sendTextMessage(channel, {
-                send_text: true,
-                text_content: validation.error,
-                reply_to: message.id
-            });
-            return;
-        }
-        validImageMedia.push(validation.media);
-    }
 
     const promptContext = {
         channel,
@@ -457,10 +497,30 @@ export async function handleMention(message) {
         model: getConfig().model
     };
 
+    // Indicador de "escribiendo..." con keep-alive y aviso temporal de turno
+    feedback.start();
+
     try {
-        const extraNote = await resolveVideoContext(message);
-        // Resumir un video tarda más que el indicador de escritura: refrescarlo
-        if (extraNote) channel.sendTyping?.().catch(() => { });
+        // Validar y normalizar adjuntos de imagen antes de llamar al agente
+        const candidateAttachments = await extractCandidateAttachments(message);
+        const validImageMedia = [];
+
+        for (const att of candidateAttachments) {
+            const validation = validateImageAttachment(att);
+            if (!validation.valid) {
+                console.warn(`[Mention] Rechazando mención por adjunto inválido: ${validation.error}`);
+                await feedback.finish();
+                await sendTextMessage(channel, {
+                    send_text: true,
+                    text_content: validation.error,
+                    reply_to: message.id
+                });
+                return;
+            }
+            validImageMedia.push(validation.media);
+        }
+
+        const extraNote = await resolveVideoContext(message, feedback, summarizeVideoFn);
 
         const history = await buildConversationContext(message, {
             limit: getContextLimit(),
@@ -480,7 +540,7 @@ export async function handleMention(message) {
             await sendDebugAttachment(channel, '💬 CONTEXTO ENVIADO', renderHistory(history));
         }
 
-        const { response, trace, usage, grounding, provider, model } = await callAgent(history, promptContext);
+        const { response, failure, trace, usage, grounding, provider, model } = await callAgent(history, promptContext);
 
         if (debugMode === 'full' && trace) {
             const toolTrace = trace
@@ -494,14 +554,41 @@ export async function handleMention(message) {
 
         if (!response) {
             console.warn('[Mention] El modelo no devolvió respuesta.');
+            await feedback.finish();
+            const errorText = formatUserFacingError(
+                failure || { category: 'empty_response', finishReason: null, status: null, model: model || promptContext.model || null },
+                { debugMode }
+            );
+            await sendTextMessage(channel, {
+                send_text: true,
+                text_content: errorText,
+                reply_to: message.id
+            });
             return;
         }
 
         const parsed = parseAIResponse(response);
 
+        if (!hasDeliverableOutput(parsed)) {
+            console.warn('[Mention] La respuesta del modelo no produjo contenido entregable.');
+            await feedback.finish();
+            const errorText = formatUserFacingError(
+                failure || { category: 'empty_response', finishReason: null, status: null, model: model || promptContext.model || null },
+                { debugMode }
+            );
+            await sendTextMessage(channel, {
+                send_text: true,
+                text_content: errorText,
+                reply_to: message.id
+            });
+            return;
+        }
+
+        await feedback.finish();
+
         let isFirst = true;
         for (const output of parsed.messages) {
-            if (output.text_content || output.attachment) {
+            if (isDeliverableText(output) || output.attachment) {
                 // Solo el primer mensaje se envía como reply, para no repetir la cita
                 await sendTextMessage(channel, { ...output, reply_to: isFirst ? message.id : null });
                 isFirst = false;
@@ -524,8 +611,17 @@ export async function handleMention(message) {
             category: 'agent_error',
             summary: `Mention pipeline error (${info.category}): ${info.summary}`
         });
-        if (debugMode && debugMode !== 'off') {
-            await channel.send(`**Error**: ${error.message}`).catch(() => { });
-        }
+        await feedback.finish();
+        const errorText = formatUserFacingError(
+            { category: info.category, finishReason: null, status: info.status, model: promptContext.model || null },
+            { debugMode }
+        );
+        await sendTextMessage(channel, {
+            send_text: true,
+            text_content: errorText,
+            reply_to: message.id
+        });
+    } finally {
+        await feedback.finish();
     }
 }

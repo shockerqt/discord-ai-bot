@@ -28,6 +28,13 @@ import {
     clearRecentErrors
 } from '../utils/errorStore.js';
 import { getToolDefinitions, executeTool } from '../utils/tools/registry.js';
+import {
+    createTurnFeedback,
+    DEFAULT_TYPING_INTERVAL_MS,
+    DEFAULT_DELAYED_NOTICE_MS,
+    DEFAULT_DELAYED_NOTICE_TEXT
+} from '../utils/turnFeedback.js';
+import { formatUserFacingError, BLOCKED_FINISH_REASONS } from '../utils/userFacingErrors.js';
 
 const BOT_ID = 'lumi-bot-id';
 const botUser = { id: BOT_ID, tag: 'Lumi#1337', username: 'Lumi' };
@@ -645,9 +652,9 @@ await test('Pipeline completo: cambia de modelo si el principal agota la cuota',
     }
 });
 
-await test('Pipeline completo: no envía nada si el modelo falla del todo', async () => {
+await test('Pipeline completo: responde con un mensaje de error seguro si el modelo falla del todo', async () => {
     const fake = {
-        complete: async () => { throw new Error('Bad Request'); }
+        complete: async () => { throw new Error('Bad Request: internal secret detail'); }
     };
     ChatProviderFactory.createProvider = () => fake;
 
@@ -656,7 +663,10 @@ await test('Pipeline completo: no envía nada si el modelo falla del todo', asyn
         const trigger = createMockMessage({ content: '<@lumi-bot-id> hola', mentionsBot: true, channel });
 
         await handleMention(trigger);
-        assert.equal(channel.sent.length, 0, 'no debe enviar mensajes vacíos ni errores al canal');
+        assert.equal(channel.sent.length, 1, 'debe enviar una respuesta de error amigable en lugar de fallar en silencio');
+        assert.equal(channel.sent[0].reply?.messageReference, trigger.id, 'debe responder citando el mensaje original');
+        assert.equal(channel.sent[0].content.includes('Bad Request'), false, 'no debe filtrar err.message');
+        assert.equal(channel.sent[0].content.includes('internal secret detail'), false, 'no debe filtrar err.message');
     } finally {
         ChatProviderFactory.createProvider = realCreateProvider;
     }
@@ -1605,6 +1615,586 @@ await test('getSystemMessage documenta recent_errors_tool en el prefijo estátic
         assert.ok(asstToolIdx < asstPersIdx, 'recent_errors_tool debe preceder a instrucciones dinámicas en assistant');
     } finally {
         setPersonality(prevPersonality);
+    }
+});
+
+// ============================================================================
+// 10. TURN FEEDBACK Y ERRORES USER-FACING (LUMI-020)
+// ============================================================================
+
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+await test('turnFeedback: keep-alive de typing, tolerancia a fallos de API y parada limpia en finish()', async () => {
+    assert.equal(DEFAULT_TYPING_INTERVAL_MS, 8000);
+    assert.equal(DEFAULT_DELAYED_NOTICE_MS, 13000);
+    assert.ok(DEFAULT_DELAYED_NOTICE_TEXT.length > 0);
+
+    // 1. Múltiples ticks de typing y parada en finish()
+    let typingTicks = 0;
+    const channel = {
+        sendTyping: async () => { typingTicks++; },
+        send: async () => ({ delete: async () => {}, edit: async () => {} }),
+    };
+    const fb = createTurnFeedback(channel, { typingIntervalMs: 15, delayedNoticeMs: null });
+    fb.start();
+    assert.equal(typingTicks, 1, 'debe disparar sendTyping inmediatamente');
+    await sleep(55);
+    assert.ok(typingTicks >= 3, `debe mantener vivo typing en turnos largos (got ${typingTicks})`);
+    await fb.finish();
+    const countAtFinish = typingTicks;
+    await sleep(40);
+    assert.equal(typingTicks, countAtFinish, 'no debe seguir enviando typing después de finish()');
+
+    // 2. Ignora errores síncronos y promesas rechazadas en sendTyping()
+    let syncCalls = 0;
+    const syncThrowChannel = {
+        sendTyping: () => {
+            syncCalls++;
+            throw new Error('sync typing error');
+        }
+    };
+    const fbSync = createTurnFeedback(syncThrowChannel, { typingIntervalMs: 15, delayedNoticeMs: null });
+    fbSync.start();
+    await sleep(35);
+    await fbSync.finish();
+    assert.ok(syncCalls >= 2, 'debe sobrevivir a throws síncronos en sendTyping');
+
+    let rejectCalls = 0;
+    const rejectChannel = {
+        sendTyping: async () => {
+            rejectCalls++;
+            throw new Error('async typing error');
+        }
+    };
+    const fbReject = createTurnFeedback(rejectChannel, { typingIntervalMs: 15, delayedNoticeMs: null });
+    fbReject.start();
+    await sleep(35);
+    await fbReject.finish();
+    assert.ok(rejectCalls >= 2, 'debe sobrevivir a rechazos asíncronos en sendTyping');
+});
+
+await test('turnFeedback: aviso temporal único, umbral de demora, edición única y limpieza ante race condition', async () => {
+    // 1. Turno rápido: no envía aviso
+    const fastSent = [];
+    const fastChannel = {
+        sendTyping: async () => {},
+        send: async (text) => {
+            fastSent.push(text);
+            return { delete: async () => {}, edit: async () => {} };
+        }
+    };
+    const fbFast = createTurnFeedback(fastChannel, { typingIntervalMs: 50, delayedNoticeMs: 80 });
+    fbFast.start();
+    await sleep(15);
+    await fbFast.finish();
+    await sleep(90);
+    assert.equal(fastSent.length, 0, 'un turno rápido no debe publicar aviso temporal');
+
+    // 2. Turno lento: emite exactamente un aviso y lo borra en finish()
+    const events = [];
+    const slowChannel = {
+        sendTyping: async () => {},
+        send: async (text) => {
+            events.push({ type: 'send', text });
+            return {
+                edit: async (next) => events.push({ type: 'edit', text: next }),
+                delete: async () => events.push({ type: 'delete' }),
+            };
+        }
+    };
+    const fbSlow = createTurnFeedback(slowChannel, { typingIntervalMs: 100, delayedNoticeMs: 20 });
+    fbSlow.start();
+    await sleep(50);
+    await fbSlow.showNotice('Segundo estado');
+    await fbSlow.finish();
+
+    const sends = events.filter(e => e.type === 'send');
+    const edits = events.filter(e => e.type === 'edit');
+    const deletes = events.filter(e => e.type === 'delete');
+    assert.equal(sends.length, 1, 'debe existir a lo sumo un mensaje de aviso temporal por turno');
+    assert.equal(edits.length, 1, 'un segundo showNotice debe editar el aviso existente en vez de enviar otro');
+    assert.equal(deletes.length, 1, 'finish() debe borrar el aviso temporal una única vez');
+
+    // 3. Race condition: finish() se ejecuta mientras channel.send() sigue en vuelo
+    let resolveSend;
+    let deletedInFlight = 0;
+    const racyChannel = {
+        sendTyping: async () => {},
+        send: () => new Promise(resolve => {
+            resolveSend = () => resolve({
+                delete: async () => { deletedInFlight++; },
+                edit: async () => {},
+            });
+        })
+    };
+    const fbRace = createTurnFeedback(racyChannel, { typingIntervalMs: 100, delayedNoticeMs: null });
+    fbRace.start();
+    const showPromise = fbRace.showNotice('En vuelo...');
+    const finishPromise = fbRace.finish();
+    resolveSend();
+    await Promise.all([showPromise, finishPromise]);
+    assert.equal(deletedInFlight, 1, 'finish() debe esperar el envío en vuelo y borrar el aviso exactamente una vez');
+});
+
+await test('GeminiChatAdapter expone finishReason desde candidates[0].finishReason, promptFeedback.blockReason o null', async () => {
+    const adapter = new GeminiChatAdapter({ apiKey: 'test-key' });
+
+    const cases = [
+        { raw: { text: 'ok', candidates: [{ finishReason: 'STOP' }], usageMetadata: {} }, expected: 'STOP' },
+        { raw: { text: '', candidates: [{ finishReason: 'SAFETY' }], usageMetadata: {} }, expected: 'SAFETY' },
+        { raw: { text: '', candidates: [{ finishReason: 'MAX_TOKENS' }], usageMetadata: {} }, expected: 'MAX_TOKENS' },
+        { raw: { text: '', candidates: [], promptFeedback: { blockReason: 'PROHIBITED_CONTENT' }, usageMetadata: {} }, expected: 'PROHIBITED_CONTENT' },
+        { raw: { text: 'ok', usageMetadata: {} }, expected: null },
+    ];
+
+    for (const c of cases) {
+        adapter.client = {
+            models: { generateContent: async () => c.raw }
+        };
+        const res = await adapter.complete([{ role: 'user', content: 'hola' }], { model: 'gemini-3.8-flash' });
+        assert.equal(res.finishReason, c.expected, `finishReason esperado: ${c.expected}`);
+    }
+});
+
+await test('formatUserFacingError mapea categorías y finishReasons sin filtrar secretos ni err.message', () => {
+    const categories = [
+        'rate_limit', 'overloaded', 'timeout', 'auth_error', 'invalid_request',
+        'upstream_error', 'network_error', 'content_blocked', 'max_tokens',
+        'empty_response', 'unknown_error'
+    ];
+    for (const category of categories) {
+        const msg = formatUserFacingError({ category, status: 503, model: 'gemini-3.8-flash', message: 'RAW_SECRET_MSG' });
+        assert.ok(msg.length > 10, `debe devolver mensaje legible para ${category}`);
+        assert.equal(msg.includes('RAW_SECRET_MSG'), false, 'nunca debe incluir raw message');
+        assert.equal(msg.includes('[debug:'), false, 'con debugMode=null no debe incluir sufijo debug');
+    }
+
+    for (const reason of BLOCKED_FINISH_REASONS) {
+        const msg = formatUserFacingError({ category: 'empty_response', finishReason: reason });
+        assert.ok(msg.includes('filtro de seguridad'), `finishReason ${reason} debe mapear a content_blocked`);
+    }
+
+    const maxTokMsg = formatUserFacingError({ category: 'empty_response', finishReason: 'MAX_TOKENS' });
+    assert.ok(maxTokMsg.includes('límite máximo de longitud'));
+
+    // debugMode = 'off' y null omiten sufijo; 'thoughts' y 'full' agregan metadata compacta redactada
+    const offMsg = formatUserFacingError(
+        { category: 'rate_limit', status: 429, model: 'gemini-4-hydrogen' },
+        { debugMode: 'off' }
+    );
+    assert.equal(offMsg.includes('[debug:'), false, 'debugMode=off debe omitir detalles');
+
+    const thoughtsMsg = formatUserFacingError(
+        { category: 'rate_limit', status: 429, model: 'gemini-4-hydrogen?key=AIzaSySecretKey123456789012345' },
+        { debugMode: 'thoughts' }
+    );
+    assert.ok(thoughtsMsg.includes('[debug: category=rate_limit | model='), 'debugMode=thoughts debe agregar metadata');
+    assert.ok(thoughtsMsg.includes('status=429'));
+    assert.equal(thoughtsMsg.includes('AIzaSySecretKey'), false, 'metadata debug debe redactar secretos');
+
+    const fullMsg = formatUserFacingError(
+        { category: 'content_blocked', finishReason: 'SAFETY', model: 'gemini-3.8-flash' },
+        { debugMode: 'full' }
+    );
+    assert.ok(fullMsg.includes('[debug: category=content_blocked | finishReason=SAFETY | model=gemini-3.8-flash]'));
+});
+
+await test('Pipeline E2E: typing keep-alive, aviso temporal en turnos lentos y borrado antes de la respuesta final', async () => {
+    const timeline = [];
+    let typingCalls = 0;
+
+    const channel = createMockChannel({ history: [] });
+    channel.sendTyping = async () => {
+        typingCalls++;
+        timeline.push('typing');
+    };
+    channel.send = async (options) => {
+        const payload = typeof options === 'string' ? { content: options } : options;
+        channel.sent.push(payload);
+        timeline.push(`send:${payload.content}`);
+        return {
+            id: `sent-${channel.sent.length}`,
+            content: payload.content ?? '',
+            author: botUser,
+            delete: async () => { timeline.push(`delete:${payload.content}`); },
+            edit: async (next) => { timeline.push(`edit:${next}`); },
+        };
+    };
+
+    const slowProvider = {
+        complete: async (messages, options) => {
+            await sleep(70);
+            return {
+                content: '<MESSAGE><TEXT_CONTENT>Listo, acá está tu respuesta.</TEXT_CONTENT></MESSAGE>',
+                toolCalls: null,
+                finishReason: 'STOP',
+                usage: null,
+                provider: 'fake',
+                model: options.model,
+            };
+        }
+    };
+    ChatProviderFactory.createProvider = () => slowProvider;
+
+    try {
+        const trigger = createMockMessage({ content: '<@lumi-bot-id> pensalo bien', mentionsBot: true, channel });
+        await handleMention(trigger, {
+            feedbackOptions: { typingIntervalMs: 20, delayedNoticeMs: 25 }
+        });
+
+        assert.ok(typingCalls >= 3, `debe refrescar typing durante turno lento (got ${typingCalls})`);
+        const typingAtEnd = typingCalls;
+        await sleep(50);
+        assert.equal(typingCalls, typingAtEnd, 'typing debe detenerse antes de terminar handleMention');
+
+        const noticeSendIdx = timeline.indexOf(`send:${DEFAULT_DELAYED_NOTICE_TEXT}`);
+        const noticeDeleteIdx = timeline.indexOf(`delete:${DEFAULT_DELAYED_NOTICE_TEXT}`);
+        const finalSendIdx = timeline.indexOf('send:Listo, acá está tu respuesta.');
+        assert.ok(noticeSendIdx >= 0, 'debe enviar aviso temporal en turno lento');
+        assert.ok(noticeDeleteIdx > noticeSendIdx, 'debe borrar el aviso temporal');
+        assert.ok(finalSendIdx > noticeDeleteIdx, 'el aviso temporal debe borrarse ANTES de enviar la respuesta final');
+        assert.equal(timeline.some(e => e.startsWith('edit:')), false, 'nunca debe editar el aviso temporal en la respuesta final');
+    } finally {
+        ChatProviderFactory.createProvider = realCreateProvider;
+    }
+});
+
+await test('Pipeline E2E: typing se detiene en salida temprana por adjunto inválido', async () => {
+    let typingCalls = 0;
+    const channel = createMockChannel({ history: [] });
+    channel.sendTyping = async () => { typingCalls++; };
+
+    const trigger = createMockMessage({
+        content: '<@lumi-bot-id> mira este pdf',
+        mentionsBot: true,
+        attachments: [{ contentType: 'application/pdf', name: 'doc.pdf', url: 'http://cdn/doc.pdf', size: 1000 }],
+        channel
+    });
+
+    await handleMention(trigger, { feedbackOptions: { typingIntervalMs: 15, delayedNoticeMs: 20 } });
+    const countAfter = typingCalls;
+    await sleep(50);
+    assert.equal(typingCalls, countAfter, 'typing debe detenerse al rechazar adjunto inválido');
+    assert.equal(channel.sent.length, 1, 'solo debe enviar el rechazo de adjunto sin aviso temporal');
+});
+
+await test('Pipeline E2E: migración de aviso de YouTube (éxito y fallo) usa un único aviso temporal y lo borra antes de responder', async () => {
+    // 1. Éxito con LLM lento (no debe duplicar aviso)
+    const timelineOk = [];
+    const channelOk = createMockChannel({ history: [] });
+    channelOk.send = async (options) => {
+        const payload = typeof options === 'string' ? { content: options } : options;
+        channelOk.sent.push(payload);
+        timelineOk.push(`send:${payload.content}`);
+        return {
+            id: `sent-${channelOk.sent.length}`,
+            content: payload.content ?? '',
+            delete: async () => { timelineOk.push(`delete:${payload.content}`); },
+            edit: async (next) => { timelineOk.push(`edit:${next}`); },
+        };
+    };
+
+    const providerOk = {
+        complete: async (messages, options) => {
+            await sleep(45);
+            return {
+                content: '<MESSAGE><TEXT_CONTENT>El video trata de gatitos.</TEXT_CONTENT></MESSAGE>',
+                toolCalls: null,
+                finishReason: 'STOP',
+                provider: 'fake',
+                model: options.model,
+            };
+        }
+    };
+    ChatProviderFactory.createProvider = () => providerOk;
+
+    try {
+        const triggerOk = createMockMessage({
+            content: '<@lumi-bot-id> mira https://youtu.be/dQw4w9WgXcQ',
+            mentionsBot: true,
+            channel: channelOk
+        });
+        await handleMention(triggerOk, {
+            feedbackOptions: { typingIntervalMs: 20, delayedNoticeMs: 15 },
+            summarizeVideo: async () => 'Video corto sobre gatitos jugando.'
+        });
+
+        const ytNotice = '👀 **Estoy viendo el video...** dame unos segundos.';
+        assert.equal(channelOk.sent.filter(m => m.content === ytNotice).length, 1, 'debe publicar el aviso de YouTube');
+        assert.equal(channelOk.sent.filter(m => m.content === DEFAULT_DELAYED_NOTICE_TEXT).length, 0, 'no debe publicar un segundo aviso temporal');
+        assert.ok(timelineOk.indexOf(`delete:${ytNotice}`) < timelineOk.indexOf('send:El video trata de gatitos.'), 'debe borrar el aviso de YouTube antes de la respuesta final');
+
+        // 2. Fallo al resumir video: borra el aviso y deja que Lumi responda con la nota de fallback
+        const timelineFail = [];
+        const channelFail = createMockChannel({ history: [] });
+        channelFail.send = async (options) => {
+            const payload = typeof options === 'string' ? { content: options } : options;
+            channelFail.sent.push(payload);
+            timelineFail.push(`send:${payload.content}`);
+            return {
+                id: `sent-${channelFail.sent.length}`,
+                content: payload.content ?? '',
+                delete: async () => { timelineFail.push(`delete:${payload.content}`); },
+                edit: async (next) => { timelineFail.push(`edit:${next}`); },
+            };
+        };
+
+        let capturedMessages = null;
+        ChatProviderFactory.createProvider = () => ({
+            complete: async (messages, options) => {
+                capturedMessages = messages;
+                return {
+                    content: '<MESSAGE><TEXT_CONTENT>No pude ver el video, pero decime de qué trata.</TEXT_CONTENT></MESSAGE>',
+                    toolCalls: null,
+                    finishReason: 'STOP',
+                    provider: 'fake',
+                    model: options.model,
+                };
+            }
+        });
+
+        const triggerFail = createMockMessage({
+            content: '<@lumi-bot-id> mira https://youtu.be/dQw4w9WgXcQ',
+            mentionsBot: true,
+            channel: channelFail
+        });
+        await handleMention(triggerFail, {
+            feedbackOptions: { typingIntervalMs: 20, delayedNoticeMs: 50 },
+            summarizeVideo: async () => { throw new Error('YouTube 503'); }
+        });
+
+        assert.equal(timelineFail.some(e => e.startsWith('edit:')), false, 'no debe dejar un aviso editado permanente al fallar el video');
+        assert.ok(timelineFail.indexOf(`delete:${ytNotice}`) < timelineFail.indexOf('send:No pude ver el video, pero decime de qué trata.'));
+        assert.ok(capturedMessages.some(m => m.content?.includes('no pudo procesar el video')), 'debe pasar la nota de fallback al modelo');
+    } finally {
+        ChatProviderFactory.createProvider = realCreateProvider;
+    }
+});
+
+await test('Pipeline E2E: elimina fallos silenciosos en fallbacks agotados, errores irrecuperables, finishReasons vacíos, NULL y excepciones', async () => {
+    clearRecentErrors();
+    const scenarios = [
+        {
+            name: '429 fallbacks agotados',
+            provider: {
+                complete: async () => {
+                    const e = new Error('429 RESOURCE_EXHAUSTED key=AIzaSySecretKey123456789012345');
+                    e.status = 429;
+                    throw e;
+                }
+            },
+            expectSubstring: 'límite de uso',
+            forbid: ['RESOURCE_EXHAUSTED', 'AIzaSySecretKey'],
+        },
+        {
+            name: '503 fallbacks agotados',
+            provider: {
+                complete: async () => {
+                    const e = new Error('503 Service Overloaded secret-503');
+                    e.status = 503;
+                    throw e;
+                }
+            },
+            expectSubstring: 'mucha demanda',
+            forbid: ['secret-503'],
+        },
+        {
+            name: '504 timeout fallbacks agotados',
+            provider: {
+                complete: async () => {
+                    const e = new Error('504 DEADLINE_EXCEEDED secret-timeout');
+                    e.status = 504;
+                    throw e;
+                }
+            },
+            expectSubstring: 'tiempo de espera',
+            forbid: ['DEADLINE_EXCEEDED', 'secret-timeout'],
+        },
+        {
+            name: '401 auth error',
+            provider: {
+                complete: async () => {
+                    const e = new Error('Invalid API key AIzaSySecretKey123456789012345');
+                    e.status = 401;
+                    throw e;
+                }
+            },
+            expectSubstring: 'autenticación',
+            forbid: ['Invalid API key', 'AIzaSySecretKey'],
+        },
+        {
+            name: '500 upstream error',
+            provider: {
+                complete: async () => {
+                    const e = new Error('Internal Server Error stack-trace-leak');
+                    e.status = 500;
+                    throw e;
+                }
+            },
+            expectSubstring: 'error temporal',
+            forbid: ['stack-trace-leak'],
+        },
+        {
+            name: 'network error',
+            provider: {
+                complete: async () => {
+                    const e = new Error('fetch failed ECONNREFUSED internal-host');
+                    e.code = 'ECONNREFUSED';
+                    throw e;
+                }
+            },
+            expectSubstring: 'problema de conexión',
+            forbid: ['internal-host'],
+        },
+        {
+            name: 'empty SAFETY',
+            provider: {
+                complete: async (_, opts) => ({ content: '', toolCalls: [], finishReason: 'SAFETY', model: opts.model })
+            },
+            expectSubstring: 'filtro de seguridad',
+            forbid: [],
+        },
+        {
+            name: 'empty RECITATION',
+            provider: {
+                complete: async (_, opts) => ({ content: '', toolCalls: [], finishReason: 'RECITATION', model: opts.model })
+            },
+            expectSubstring: 'filtro de seguridad',
+            forbid: [],
+        },
+        {
+            name: 'empty PROHIBITED_CONTENT',
+            provider: {
+                complete: async (_, opts) => ({ content: '', toolCalls: [], finishReason: 'PROHIBITED_CONTENT', model: opts.model })
+            },
+            expectSubstring: 'filtro de seguridad',
+            forbid: [],
+        },
+        {
+            name: 'empty MAX_TOKENS',
+            provider: {
+                complete: async (_, opts) => ({ content: '', toolCalls: [], finishReason: 'MAX_TOKENS', model: opts.model })
+            },
+            expectSubstring: 'límite máximo de longitud',
+            forbid: [],
+        },
+        {
+            name: 'empty generic',
+            provider: {
+                complete: async (_, opts) => ({ content: '', toolCalls: [], finishReason: null, model: opts.model })
+            },
+            expectSubstring: 'respuesta vacía',
+            forbid: [],
+        },
+        {
+            name: 'NULL-only TEXT_CONTENT sin adjunto ni reacción',
+            provider: {
+                complete: async (_, opts) => ({
+                    content: '<MESSAGE><TEXT_CONTENT>NULL</TEXT_CONTENT></MESSAGE>',
+                    toolCalls: [],
+                    finishReason: 'STOP',
+                    model: opts.model
+                })
+            },
+            expectSubstring: 'respuesta vacía',
+            forbid: ['NULL'],
+        },
+    ];
+
+    try {
+        for (const s of scenarios) {
+            ChatProviderFactory.createProvider = () => s.provider;
+            let typingCalls = 0;
+            const channel = createMockChannel({ history: [] });
+            channel.sendTyping = async () => { typingCalls++; };
+            const trigger = createMockMessage({ content: '<@lumi-bot-id> prueba', mentionsBot: true, channel });
+
+            await handleMention(trigger, { feedbackOptions: { typingIntervalMs: 15, delayedNoticeMs: 500 } });
+            const typingAtEnd = typingCalls;
+            await sleep(30);
+            assert.equal(typingCalls, typingAtEnd, `[${s.name}] typing debe detenerse al fallar`);
+
+            assert.equal(channel.sent.length, 1, `[${s.name}] debe enviar exactamente 1 mensaje de error`);
+            const text = channel.sent[0].content;
+            assert.ok(text.includes(s.expectSubstring), `[${s.name}] texto "${text}" debe incluir "${s.expectSubstring}"`);
+            assert.equal(text.includes('[debug:'), false, `[${s.name}] sin debugMode no debe incluir sufijo debug`);
+            for (const forbidden of s.forbid) {
+                assert.equal(text.includes(forbidden), false, `[${s.name}] no debe filtrar "${forbidden}"`);
+            }
+        }
+
+        // Excepción inesperada en el pipeline (catch externo de handleMention) en modo normal y modo debug
+        ChatProviderFactory.createProvider = () => {
+            throw new Error('Unexpected crash Bearer super-secret-token-123456');
+        };
+        const unexpectedChannel = createMockChannel({ history: [] });
+        unexpectedChannel.id = 'unexpected-debug-test';
+        const triggerCrash = createMockMessage({ content: '<@lumi-bot-id> boom', mentionsBot: true, channel: unexpectedChannel });
+        await handleMention(triggerCrash, { feedbackOptions: { typingIntervalMs: 15, delayedNoticeMs: 500 } });
+        assert.equal(unexpectedChannel.sent.length, 1);
+        assert.equal(unexpectedChannel.sent[0].content.includes('super-secret-token'), false);
+        assert.equal(unexpectedChannel.sent[0].content.includes('Unexpected crash'), false);
+        assert.equal(unexpectedChannel.sent[0].content.includes('[debug:'), false);
+
+        // Con debugMode = 'thoughts': agrega sufijo compacto redactado, sigue sin filtrar err.message
+        debugChannels.set(unexpectedChannel.id, 'thoughts');
+        unexpectedChannel.sent.length = 0;
+        await handleMention(triggerCrash, { feedbackOptions: { typingIntervalMs: 15, delayedNoticeMs: 500 } });
+        assert.equal(unexpectedChannel.sent.length, 1);
+        assert.equal(unexpectedChannel.sent[0].content.includes('super-secret-token'), false, 'debug mode tampoco debe filtrar err.message');
+        assert.equal(unexpectedChannel.sent[0].content.includes('Unexpected crash'), false, 'debug mode tampoco debe filtrar err.message');
+        assert.ok(unexpectedChannel.sent[0].content.includes('[debug: category=unknown_error'), 'debug mode debe incluir metadata compacta');
+    } finally {
+        debugChannels.delete('unexpected-debug-test');
+        ChatProviderFactory.createProvider = realCreateProvider;
+        clearRecentErrors();
+    }
+});
+
+await test('Pipeline E2E: turnos degradados exitosos (model fallback, grounding fallback, tool error recuperado) permanecen silenciosos', async () => {
+    clearRecentErrors();
+    try {
+        // 1. Model fallback recuperado + grounding fallback + tool error recuperado en el mismo turno
+        let calls = 0;
+        const degradedProvider = {
+            complete: async (messages, options) => {
+                calls++;
+                if (calls === 1) {
+                    const err = new Error('503 overloaded');
+                    err.status = 503;
+                    throw err;
+                }
+                if (calls === 2) {
+                    return {
+                        content: '',
+                        toolCalls: [{ id: 'tc-err', function: { name: 'nonexistent_tool', arguments: '{}' } }],
+                        grounding: { queries: [], sources: [], fallback: true },
+                        finishReason: 'STOP',
+                        provider: 'Gemini',
+                        model: options.model,
+                    };
+                }
+                return {
+                    content: '<MESSAGE><TEXT_CONTENT>Todo resuelto sin avisos de error.</TEXT_CONTENT></MESSAGE>',
+                    toolCalls: [],
+                    grounding: { queries: [], sources: [], fallback: false },
+                    finishReason: 'STOP',
+                    provider: 'Gemini',
+                    model: options.model,
+                };
+            }
+        };
+        ChatProviderFactory.createProvider = () => degradedProvider;
+
+        const channel = createMockChannel({ history: [] });
+        const trigger = createMockMessage({ content: '<@lumi-bot-id> probando recuperacion', mentionsBot: true, channel });
+        await handleMention(trigger);
+
+        assert.equal(channel.sent.length, 1, 'solo debe enviar la respuesta normal');
+        assert.equal(channel.sent[0].content, 'Todo resuelto sin avisos de error.');
+    } finally {
+        ChatProviderFactory.createProvider = realCreateProvider;
+        clearRecentErrors();
     }
 });
 
