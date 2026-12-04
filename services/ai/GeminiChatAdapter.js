@@ -354,7 +354,8 @@ export class GeminiChatAdapter extends ChatCompletionProvider {
                 const usage = {
                     promptTokens: usageMetadata.promptTokenCount || 0,
                     completionTokens: usageMetadata.candidatesTokenCount || 0,
-                    totalTokens: usageMetadata.totalTokenCount || 0
+                    totalTokens: usageMetadata.totalTokenCount || 0,
+                    cachedTokens: usageMetadata.cachedContentTokenCount || 0
                 };
 
                 return {
