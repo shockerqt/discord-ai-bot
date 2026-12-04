@@ -8,7 +8,7 @@ import { ChatProviderFactory } from '../services/ai/ChatProviderFactory.js';
 import { getSystemMessage, getAgentParams } from '../utils/agentManager.js';
 import { buildConversationContext, renderHistory, extractMedia } from '../utils/contextBuilder.js';
 import { getToolDefinitions, executeTool } from '../utils/tools/registry.js';
-import { getConfig, getContextLimit } from '../utils/configStore.js';
+import { getConfig, getContextLimit, getWebSearch } from '../utils/configStore.js';
 import { getDebugMode } from '../commands/debug.js';
 import { parseAIResponse } from './message/responseParser.js';
 import { sendTextMessage, sendReactions, sendDebugOutput } from './message/messageSender.js';
@@ -67,6 +67,21 @@ async function sendResponseDebug(debugMode, channel, message, rawResponse, metad
             metaInfo += `Provider: \`${metadata.provider || 'Unknown'}\` | Model: \`${metadata.model || 'Unknown'}\`\n`;
             metaInfo += `Tokens: Prompt: ${metadata.usage.promptTokens} (Cached: ${cachedTokens}, ${cacheHitPct}%), Completion: ${metadata.usage.completionTokens}, Total: ${metadata.usage.totalTokens}`;
         }
+        if (metadata.grounding && (metadata.grounding.queries?.length > 0 || metadata.grounding.sources?.length > 0)) {
+            const queriesText = (metadata.grounding.queries || []).slice(0, 5).join(' | ');
+            const sourcesText = (metadata.grounding.sources || [])
+                .slice(0, 5)
+                .map(s => (s.uri ? `${s.title || s.uri} (<${s.uri}>)` : s.title))
+                .filter(Boolean)
+                .join('\n- ');
+            let groundingInfo = `\n**Grounding**\n`;
+            if (queriesText) groundingInfo += `Queries: ${queriesText}\n`;
+            if (sourcesText) groundingInfo += `Sources:\n- ${sourcesText}`;
+            if (groundingInfo.length > 900) {
+                groundingInfo = groundingInfo.slice(0, 897) + '...';
+            }
+            metaInfo += groundingInfo;
+        }
         await sendDebugOutput(channel, rawResponse, metaInfo);
     } else if (debugMode === 'thoughts') {
         const thought = rawResponse.match(/<THOUGHT>([\s\S]*?)<\/THOUGHT>/i);
@@ -95,10 +110,14 @@ async function callAgent(history, context = {}) {
     const tools = getToolDefinitions();
 
     const primaryModel = context.model || getConfig().model;
+    const webSearch = context.webSearch !== undefined ? Boolean(context.webSearch) : getWebSearch();
     const models = [primaryModel, ...FALLBACK_MODELS.filter(m => m !== primaryModel)];
     let modelIndex = 0;
 
     const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0, cachedTokens: 0 };
+    const grounding = { queries: [], sources: [], fallbackCount: 0 };
+    const seenQueries = new Set();
+    const seenSources = new Set();
     let finalContent = '';
     let finalProvider = '';
     let finalModel = '';
@@ -114,6 +133,7 @@ async function callAgent(history, context = {}) {
                 model: currentModel,
                 tools,
                 toolChoice: 'auto',
+                webSearch,
                 temperature: params.temperature,
                 presencePenalty: params.presence_penalty,
                 frequencyPenalty: params.frequency_penalty
@@ -126,6 +146,24 @@ async function callAgent(history, context = {}) {
                 usage.completionTokens += response.usage.completionTokens || 0;
                 usage.totalTokens += response.usage.totalTokens || 0;
                 usage.cachedTokens += response.usage.cachedTokens || 0;
+            }
+            if (response.grounding) {
+                for (const query of response.grounding.queries || []) {
+                    if (query && !seenQueries.has(query)) {
+                        seenQueries.add(query);
+                        grounding.queries.push(query);
+                    }
+                }
+                for (const source of response.grounding.sources || []) {
+                    const key = source?.uri || source?.title;
+                    if (key && !seenSources.has(key)) {
+                        seenSources.add(key);
+                        grounding.sources.push(source);
+                    }
+                }
+                if (response.grounding.fallback) {
+                    grounding.fallbackCount++;
+                }
             }
             finalProvider = response.provider || finalProvider;
             finalModel = response.model || finalModel;
@@ -184,10 +222,12 @@ async function callAgent(history, context = {}) {
     console.log(
         `[Agent] Usage provider=${finalProvider || 'unknown'} model=${finalModel || primaryModel} ` +
         `prompt=${usage.promptTokens} cached=${usage.cachedTokens} (${cacheHitPct}%) ` +
-        `completion=${usage.completionTokens} total=${usage.totalTokens} iterations=${iterations}`
+        `completion=${usage.completionTokens} total=${usage.totalTokens} iterations=${iterations} ` +
+        `webSearch=${webSearch ? 'on' : 'off'} groundingQueries=${grounding.queries.length} ` +
+        `groundingSources=${grounding.sources.length} groundingFallbacks=${grounding.fallbackCount}`
     );
 
-    return { response: finalContent || '', trace: messages, usage, provider: finalProvider, model: finalModel };
+    return { response: finalContent || '', trace: messages, usage, grounding, provider: finalProvider, model: finalModel };
 }
 
 /**
@@ -357,7 +397,7 @@ export async function handleMention(message) {
             await sendDebugAttachment(channel, '💬 CONTEXTO ENVIADO', renderHistory(history));
         }
 
-        const { response, trace, usage, provider, model } = await callAgent(history, promptContext);
+        const { response, trace, usage, grounding, provider, model } = await callAgent(history, promptContext);
 
         if (debugMode === 'full' && trace) {
             const toolTrace = trace
@@ -388,7 +428,7 @@ export async function handleMention(message) {
             }
         }
 
-        await sendResponseDebug(debugMode, channel, message, response, { usage, provider, model });
+        await sendResponseDebug(debugMode, channel, message, response, { usage, grounding, provider, model });
 
     } catch (error) {
         console.error('[Mention] Error procesando la mención:', error);

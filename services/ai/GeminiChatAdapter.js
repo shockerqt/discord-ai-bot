@@ -274,6 +274,60 @@ export class GeminiChatAdapter extends ChatCompletionProvider {
     }
 
     /**
+     * Normalizes Gemini groundingMetadata into deduplicated queries and web sources.
+     * @param {Object} response
+     * @returns {{ queries: string[], sources: Array<{ title: string, uri: string }> }}
+     */
+    _extractGroundingMetadata(response) {
+        const meta = response?.candidates?.[0]?.groundingMetadata;
+        if (!meta) return { queries: [], sources: [] };
+
+        const queries = [...new Set(
+            (meta.webSearchQueries || [])
+                .map(q => String(q || '').trim())
+                .filter(Boolean)
+        )];
+
+        const sources = [];
+        const seenUris = new Set();
+        for (const chunk of meta.groundingChunks || []) {
+            const web = chunk?.web;
+            if (!web) continue;
+            const uri = String(web.uri || '').trim();
+            const title = String(web.title || '').trim();
+            if (!uri && !title) continue;
+            const key = uri || title;
+            if (seenUris.has(key)) continue;
+            seenUris.add(key);
+            sources.push({ title, uri });
+        }
+
+        return { queries, sources };
+    }
+
+    /**
+     * Detects HTTP 400 / INVALID_ARGUMENT errors caused by a model rejecting
+     * combined googleSearch + functionDeclarations or unsupported googleSearch.
+     * @param {Error} error
+     * @returns {boolean}
+     */
+    _isCombinedToolsUnsupportedError(error) {
+        const status = error?.status || error?.httpStatus;
+        const msgLower = (error?.message || '').toLowerCase();
+        const isBadRequest = status === 400
+            || msgLower.includes('"code":400')
+            || msgLower.includes('invalid_argument');
+        if (!isBadRequest) return false;
+        return msgLower.includes('google_search')
+            || msgLower.includes('googlesearch')
+            || msgLower.includes('search')
+            || msgLower.includes('grounding')
+            || msgLower.includes('function_declaration')
+            || msgLower.includes('multi-tool')
+            || msgLower.includes('tool');
+    }
+
+    /**
      * @param {Array<Object>} messages
      * @param {Object} options
      */
@@ -284,6 +338,7 @@ export class GeminiChatAdapter extends ChatCompletionProvider {
             maxTokens,
             tools,
             toolChoice,
+            webSearch = false,
             presencePenalty,
             frequencyPenalty
         } = options;
@@ -306,8 +361,20 @@ export class GeminiChatAdapter extends ChatCompletionProvider {
         if (maxTokens !== undefined) config.maxOutputTokens = maxTokens;
         // presencePenalty and frequencyPenalty are NOT supported by Gemini/Gemma models
         if (systemInstruction) config.systemInstruction = systemInstruction;
+
+        let groundingEnabled = Boolean(webSearch);
+        let groundingFallback = false;
+        const requestTools = [];
         if (geminiTools) {
-            config.tools = geminiTools;
+            requestTools.push(...geminiTools);
+        }
+        if (groundingEnabled) {
+            requestTools.push({ googleSearch: {} });
+        }
+        if (requestTools.length > 0) {
+            config.tools = requestTools;
+        }
+        if (geminiTools) {
             if (toolChoice === 'auto') {
                 config.toolConfig = { functionCallingConfig: { mode: 'auto' } };
             } else if (toolChoice === 'any' || toolChoice === 'required') {
@@ -357,17 +424,34 @@ export class GeminiChatAdapter extends ChatCompletionProvider {
                     totalTokens: usageMetadata.totalTokenCount || 0,
                     cachedTokens: usageMetadata.cachedContentTokenCount || 0
                 };
+                const grounding = {
+                    ...this._extractGroundingMetadata(response),
+                    fallback: groundingFallback
+                };
 
                 return {
                     content: text,
                     toolCalls,
                     usage,
+                    grounding,
                     provider: 'Gemini',
                     model,
                     rawResponse: response
                 };
             } catch (error) {
                 lastError = error;
+                if (groundingEnabled && !groundingFallback && this._isCombinedToolsUnsupportedError(error)) {
+                    console.warn(`[GeminiAdapter] Model ${model} rejected googleSearch tool combination; retrying without googleSearch.`);
+                    groundingEnabled = false;
+                    groundingFallback = true;
+                    if (geminiTools) {
+                        config.tools = [...geminiTools];
+                    } else {
+                        delete config.tools;
+                    }
+                    attempt--;
+                    continue;
+                }
                 const status = error?.status || error?.httpStatus;
                 const msgLower = (error?.message || '').toLowerCase();
                 // Retry on 500, 503, 504, or client/API timeout/abort with backoff

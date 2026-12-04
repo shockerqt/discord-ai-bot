@@ -8,6 +8,8 @@
 <persona>assistant</persona>
 <!-- Mensajes previos del canal que se leen como contexto al ser mencionado (0-100) -->
 <context_limit>20</context_limit>
+<!-- Grounding nativo de búsqueda web en Gemini (true | false) -->
+<web_search>true</web_search>
 <personality>
 </personality>
 </config>

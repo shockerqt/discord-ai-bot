@@ -15,6 +15,7 @@ import { GeminiChatAdapter } from '../services/ai/GeminiChatAdapter.js';
 import { handleMention } from '../handlers/mentionHandler.js';
 import { getSystemMessage } from '../utils/agentManager.js';
 import { debugChannels } from '../commands/debug.js';
+import { getWebSearch, setWebSearch } from '../utils/configStore.js';
 import { validateImageAttachment, normalizeImageMimeType, MAX_IMAGE_SIZE } from '../services/media/mediaProcessor.js';
 
 const BOT_ID = 'lumi-bot-id';
@@ -111,6 +112,7 @@ function createFakeProvider(responses) {
                 content: next.content ?? '',
                 toolCalls: next.toolCalls ?? null,
                 usage: next.usage ?? { promptTokens: 10, completionTokens: 5, totalTokens: 15, cachedTokens: 0 },
+                grounding: next.grounding ?? { queries: [], sources: [], fallback: false },
                 provider: 'fake',
                 model: options.model,
             };
@@ -1127,6 +1129,152 @@ await test('getSystemMessage ordena emojis de forma determinista y mantiene secc
     assert.equal(promptA, promptB, 'el systemInstruction debe ser idéntico sin importar el orden del cache');
     assert.ok(promptA.includes('LISTA:\nalpha, pepe, sappy_wave (foca), zeta'), 'emojis deben ir ordenados alfabéticamente y deduplicados');
     assert.ok(promptA.indexOf('## USO DE HERRAMIENTAS (GIFs)') < promptA.indexOf('## EMOJIS DISPONIBLES'), 'reglas estáticas deben preceder a los emojis del servidor');
+});
+
+// ============================================================================
+// 8. GEMINI GOOGLE SEARCH GROUNDING (LUMI-018)
+// ============================================================================
+
+await test('GeminiChatAdapter inyecta googleSearch cuando webSearch=true y normaliza groundingMetadata', async () => {
+    const adapter = new GeminiChatAdapter({ apiKey: 'test-key' });
+    const requests = [];
+    adapter.client = {
+        models: {
+            generateContent: async (payload) => {
+                requests.push(JSON.parse(JSON.stringify(payload)));
+                return {
+                    text: 'ok',
+                    usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 20, totalTokenCount: 120 },
+                    candidates: [{
+                        groundingMetadata: {
+                            webSearchQueries: ['  clima santiago  ', 'clima santiago', ''],
+                            groundingChunks: [
+                                { web: { title: 'MeteoChile', uri: 'https://meteochile.gob.cl' } },
+                                { web: { title: 'MeteoChile dup', uri: 'https://meteochile.gob.cl' } },
+                                { web: { title: 'AccuWeather', uri: 'https://accuweather.com' } }
+                            ]
+                        }
+                    }]
+                };
+            }
+        }
+    };
+
+    const sampleTools = [{ function: { name: 'rng_tool', description: 'Roll', parameters: { type: 'object', properties: {} } } }];
+    const enabled = await adapter.complete([{ role: 'user', content: 'clima hoy' }], {
+        tools: sampleTools,
+        toolChoice: 'auto',
+        webSearch: true
+    });
+    assert.equal(requests[0].config.tools.length, 2);
+    assert.ok(requests[0].config.tools[0].functionDeclarations, 'debe conservar functionDeclarations');
+    assert.deepEqual(requests[0].config.tools[1], { googleSearch: {} });
+    assert.deepEqual(enabled.grounding.queries, ['clima santiago']);
+    assert.equal(enabled.grounding.sources.length, 2);
+    assert.equal(enabled.grounding.fallback, false);
+
+    await adapter.complete([{ role: 'user', content: 'clima hoy' }], {
+        tools: sampleTools,
+        toolChoice: 'auto',
+        webSearch: false
+    });
+    assert.equal(requests[1].config.tools.length, 1);
+    assert.equal(requests[1].config.tools.some(t => 'googleSearch' in t), false);
+});
+
+await test('GeminiChatAdapter degrada sin googleSearch ante 400 de herramientas combinadas preservando functionDeclarations', async () => {
+    const adapter = new GeminiChatAdapter({ apiKey: 'test-key' });
+    const requests = [];
+    adapter.client = {
+        models: {
+            generateContent: async (payload) => {
+                requests.push(JSON.parse(JSON.stringify(payload)));
+                if (requests.length === 1) {
+                    const err = new Error('{"error":{"code":400,"message":"Tool use with google_search and function_declarations is unsupported","status":"INVALID_ARGUMENT"}}');
+                    err.status = 400;
+                    throw err;
+                }
+                return {
+                    text: '',
+                    usageMetadata: {},
+                    candidates: [{ content: { parts: [{ functionCall: { name: 'rng_tool', args: { mode: 'ROLL' } } }] } }]
+                };
+            }
+        }
+    };
+
+    const res = await adapter.complete([{ role: 'user', content: 'tira dado' }], {
+        model: 'gemini-3.5-flash-lite',
+        tools: [{ function: { name: 'rng_tool', description: 'Roll', parameters: { type: 'object', properties: {} } } }],
+        toolChoice: 'auto',
+        webSearch: true
+    });
+
+    assert.equal(requests.length, 2, 'debe reintentar exactamente una vez sin googleSearch');
+    assert.equal(requests[0].config.tools.some(t => 'googleSearch' in t), true);
+    assert.equal(requests[1].config.tools.some(t => 'googleSearch' in t), false);
+    assert.equal(requests[1].config.tools[0].functionDeclarations[0].name, 'rng_tool');
+    assert.equal(requests[1].config.toolConfig.functionCallingConfig.mode, 'auto');
+    assert.equal(res.grounding.fallback, true);
+    assert.equal(res.toolCalls[0].function.name, 'rng_tool');
+});
+
+await test('Pipeline respeta toggle web_search, expone Grounding en debug full y loggea solo contadores sin secretos', async () => {
+    const prevWebSearch = getWebSearch();
+    const logs = [];
+    const origLog = console.log;
+    console.log = (...args) => {
+        logs.push(args.map(String).join(' '));
+        origLog(...args);
+    };
+
+    try {
+        setWebSearch(true);
+        const fakeOn = createFakeProvider([{
+            content: '<MESSAGE><TEXT_CONTENT>Hoy estará despejado.</TEXT_CONTENT></MESSAGE>',
+            usage: { promptTokens: 1500, completionTokens: 25, totalTokens: 1525, cachedTokens: 1000 },
+            grounding: {
+                queries: ['consulta secreta clima'],
+                sources: [{ title: 'MeteoChile', uri: 'https://meteochile.gob.cl' }],
+                fallback: false
+            }
+        }]);
+        ChatProviderFactory.createProvider = () => fakeOn;
+        const channel = createMockChannel({ history: [] });
+        debugChannels.set(channel.id, 'full');
+
+        try {
+            const trigger = createMockMessage({ content: '<@lumi-bot-id> como esta el clima secreto', mentionsBot: true, channel });
+            await handleMention(trigger);
+
+            assert.equal(fakeOn.calls[0].options.webSearch, true);
+            const debugMsg = channel.sent.find(m => m.content?.includes('**[DEBUG OUTPUT]**'));
+            assert.ok(debugMsg?.content.includes('**Grounding**'), 'debug full debe incluir sección Grounding');
+            assert.ok(debugMsg.content.includes('MeteoChile'), 'debug full debe incluir fuentes');
+
+            const usageLog = logs.find(l => l.includes('[Agent] Usage'));
+            assert.ok(usageLog, 'debe emitir log [Agent] Usage');
+            assert.ok(usageLog.includes('webSearch=on groundingQueries=1 groundingSources=1 groundingFallbacks=0'), `log inesperado: ${usageLog}`);
+            assert.equal(usageLog.includes('consulta secreta'), false, 'no debe loggear texto de queries');
+            assert.equal(usageLog.includes('clima secreto'), false, 'no debe loggear texto del prompt');
+        } finally {
+            debugChannels.delete(channel.id);
+        }
+
+        setWebSearch(false);
+        const fakeOff = createFakeProvider([{
+            content: '<MESSAGE><TEXT_CONTENT>Respuesta sin búsqueda.</TEXT_CONTENT></MESSAGE>'
+        }]);
+        ChatProviderFactory.createProvider = () => fakeOff;
+        const channelOff = createMockChannel({ history: [] });
+        const triggerOff = createMockMessage({ content: '<@lumi-bot-id> hola', mentionsBot: true, channel: channelOff });
+        await handleMention(triggerOff);
+        assert.equal(fakeOff.calls[0].options.webSearch, false);
+    } finally {
+        console.log = origLog;
+        setWebSearch(prevWebSearch);
+        ChatProviderFactory.createProvider = realCreateProvider;
+    }
 });
 
 // ============================================================================
