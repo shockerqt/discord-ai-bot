@@ -28,6 +28,7 @@ const DEFAULT_CONFIG = {
     frequency_penalty: 0,
     persona: PERSONAS.ASSISTANT,
     context_limit: 20,
+    web_search: true,
     personality: ''
 };
 
@@ -66,6 +67,9 @@ function parseXmlConfig(xmlContent) {
     const contextLimit = text('context_limit');
     if (contextLimit) parsed.context_limit = clampContextLimit(contextLimit);
 
+    const webSearch = text('web_search');
+    if (webSearch !== null) parsed.web_search = normalizeBoolean(webSearch, DEFAULT_CONFIG.web_search);
+
     // La personalidad puede contener cualquier cosa (incluido markdown multilínea)
     const personality = text('personality');
     if (personality !== null) parsed.personality = personality;
@@ -91,6 +95,17 @@ function clampContextLimit(value) {
 }
 
 /**
+ * Normaliza valores booleanos provenientes de XML o setters.
+ */
+function normalizeBoolean(value, fallback = true) {
+    if (typeof value === 'boolean') return value;
+    const normalized = String(value).trim().toLowerCase();
+    if (['true', '1', 'yes', 'on'].includes(normalized)) return true;
+    if (['false', '0', 'no', 'off'].includes(normalized)) return false;
+    return fallback;
+}
+
+/**
  * Generate XML from config object
  */
 function generateXml(cfg) {
@@ -102,6 +117,7 @@ function generateXml(cfg) {
 <frequency_penalty>${cfg.frequency_penalty}</frequency_penalty>
 <persona>${cfg.persona}</persona>
 <context_limit>${cfg.context_limit}</context_limit>
+<web_search>${cfg.web_search}</web_search>
 <personality>
 ${cfg.personality}
 </personality>
@@ -148,6 +164,7 @@ export function getPersonality() { return config.personality; }
 export function getProvider() { return config.provider; }
 export function getPersona() { return config.persona; }
 export function getContextLimit() { return config.context_limit; }
+export function getWebSearch() { return config.web_search; }
 
 // Setters (auto-save)
 export function setProvider(value) {
@@ -185,6 +202,12 @@ export function setContextLimit(value) {
     config.context_limit = clampContextLimit(value);
     saveConfig();
     return config.context_limit;
+}
+
+export function setWebSearch(value) {
+    config.web_search = normalizeBoolean(value, DEFAULT_CONFIG.web_search);
+    saveConfig();
+    return config.web_search;
 }
 
 export function setPersonality(value) {

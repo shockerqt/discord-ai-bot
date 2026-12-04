@@ -30,6 +30,7 @@ el proveedor con `<provider>`.
   <temperature>0.7</temperature>
   <persona>assistant</persona>              <!-- assistant | lumi -->
   <context_limit>20</context_limit>         <!-- Mensajes previos leídos como contexto -->
+  <web_search>true</web_search>             <!-- Grounding nativo con Google Search en Gemini -->
   ...
 </config>
 ```
@@ -71,6 +72,21 @@ con `gemini-4-hydrogen` y Gemini `3.7`/`3.8` Flash para mantener baja latencia y
 conversaciones y llamadas a herramientas del bot. Cada request tiene un timeout de **25 segundos**
 para `gemini-4-hydrogen` y **15 segundos** para `gemini-3.7`/`3.8`, con hasta dos intentos antes
 de activar el fallback automático.
+
+#### Búsqueda web nativa (Google Search grounding)
+
+Cuando `<web_search>true</web_search>` está activo y el proveedor es `gemini`, `GeminiChatAdapter`
+añade `{ googleSearch: {} }` a `config.tools` junto a las herramientas locales (`rng_tool`, `gif_tool`,
+`status_tool`).
+- **Degradación automática:** si un modelo de respaldo rechaza combinar `googleSearch` con
+  `functionDeclarations` (`400 INVALID_ARGUMENT`), el adaptador reintenta una vez sin `googleSearch`
+  preservando las herramientas locales.
+- **Cuota / kill switch:** Google Search grounding puede tener cuotas más estrictas en el free tier
+  (`429 RESOURCE_EXHAUSTED`, que activa el fallback de modelos). Se puede desactivar en cualquier
+  momento con `<web_search>false</web_search>` en `config.xml`.
+- **Observabilidad:** los logs `[Agent] Usage` registran únicamente contadores numéricos sin
+  prompts ni texto de consultas (`webSearch`, `groundingQueries`, `groundingSources`,
+  `groundingFallbacks`), mientras que `/debug full` muestra las consultas y fuentes usadas.
 
 > **Modelos experimentales** (pueden no estar disponibles):
 > - `gemini-3-flash-preview` — preview
