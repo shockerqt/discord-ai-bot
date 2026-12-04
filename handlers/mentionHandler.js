@@ -13,11 +13,25 @@ import { getDebugMode } from '../commands/debug.js';
 import { parseAIResponse } from './message/responseParser.js';
 import { sendTextMessage, sendReactions, sendDebugOutput } from './message/messageSender.js';
 import { summarizeYouTubeVideo, validateImageAttachment } from '../services/media/mediaProcessor.js';
+import { recordError, classifyError } from '../utils/errorStore.js';
 
 const MAX_TOOL_ITERATIONS = 10;
 
 // Modelos de respaldo si el principal se queda sin cuota o está sobrecargado
 const FALLBACK_MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
+
+function resolveProviderName(provider, finalProvider = '') {
+    if (finalProvider) return finalProvider;
+    const ctorName = provider?.constructor?.name || '';
+    if (ctorName === 'GeminiChatAdapter') return 'Gemini';
+    if (ctorName === 'GroqChatAdapter') return 'Groq';
+    if (ctorName === 'MistralChatAdapter') return 'Mistral';
+    const configured = (getConfig().provider || process.env.CHAT_PROVIDER || '').trim().toLowerCase();
+    if (configured === 'gemini') return 'Gemini';
+    if (configured === 'groq') return 'Groq';
+    if (configured === 'mistral') return 'Mistral';
+    return configured || null;
+}
 
 // ============================================================================
 // DEBUG
@@ -185,20 +199,70 @@ async function callAgent(history, context = {}) {
             for (const toolCall of toolCalls) {
                 const name = toolCall.function.name;
                 let args = {};
+                let argsParseFailed = false;
                 try {
                     args = JSON.parse(toolCall.function.arguments);
                 } catch (err) {
                     console.error(`[Tool] Argumentos inválidos para ${name}:`, err.message);
+                    argsParseFailed = true;
+                    recordError({
+                        component: 'tool',
+                        provider: null,
+                        model: currentModel,
+                        status: null,
+                        category: 'tool_error',
+                        summary: `Tool ${name} received invalid JSON arguments`
+                    });
                     args = { error: 'Invalid JSON arguments' };
                 }
 
                 console.log(`[Tool] Ejecutando ${name}`, args);
                 let result;
+                let toolThrew = false;
                 try {
                     result = await executeTool(name, args);
                 } catch (err) {
+                    toolThrew = true;
                     console.error(`[Tool] Error ejecutando ${name}:`, err);
+                    const info = classifyError(err);
+                    recordError({
+                        component: 'tool',
+                        provider: null,
+                        model: currentModel,
+                        status: info.status,
+                        category: 'tool_error',
+                        summary: `Tool ${name} threw an error: ${info.summary}`
+                    });
                     result = JSON.stringify({ error: err.message });
+                }
+
+                if (!toolThrew && !argsParseFailed && typeof result === 'string') {
+                    try {
+                        const parsedResult = JSON.parse(result);
+                        if (parsedResult && typeof parsedResult === 'object' && parsedResult.error) {
+                            const status = Number.isInteger(parsedResult.status) ? parsedResult.status : null;
+                            const detail = parsedResult.details ? `: ${parsedResult.details}` : '';
+                            recordError({
+                                component: 'tool',
+                                provider: parsedResult.provider || null,
+                                model: currentModel,
+                                status,
+                                category: 'tool_error',
+                                summary: `Tool ${name} returned error (${parsedResult.error})${detail}`
+                            });
+                        }
+                    } catch {
+                        if (/^(?:Failed to |Error:)/i.test(result)) {
+                            recordError({
+                                component: 'tool',
+                                provider: null,
+                                model: currentModel,
+                                status: null,
+                                category: 'tool_error',
+                                summary: `Tool ${name} failed: ${result}`
+                            });
+                        }
+                    }
                 }
 
                 messages.push({ role: 'tool', name, content: result, toolCallId: toolCall.id });
@@ -206,12 +270,31 @@ async function callAgent(history, context = {}) {
 
         } catch (error) {
             if (shouldFallback(error) && modelIndex < models.length - 1) {
-                console.warn(`[Agent] ${models[modelIndex]} no disponible (${error.message}), probando ${models[modelIndex + 1]}`);
+                const nextModel = models[modelIndex + 1];
+                console.warn(`[Agent] ${models[modelIndex]} no disponible (${error.message}), probando ${nextModel}`);
+                const info = classifyError(error);
+                recordError({
+                    component: 'agent',
+                    provider: resolveProviderName(provider, finalProvider),
+                    model: currentModel,
+                    status: info.status,
+                    category: 'model_fallback',
+                    summary: `Model ${currentModel} failed (${info.status ?? info.category}); fell back to ${nextModel}: ${info.summary}`
+                });
                 modelIndex++;
                 iterations--; // reintentar esta iteración con el modelo de respaldo
                 continue;
             }
             console.error('[Agent] Error irrecuperable:', error);
+            const info = classifyError(error);
+            recordError({
+                component: 'agent',
+                provider: resolveProviderName(provider, finalProvider),
+                model: currentModel,
+                status: info.status,
+                category: 'agent_error',
+                summary: `Unrecoverable error on ${currentModel} (${info.category}): ${info.summary}`
+            });
             break;
         }
     }
@@ -432,6 +515,15 @@ export async function handleMention(message) {
 
     } catch (error) {
         console.error('[Mention] Error procesando la mención:', error);
+        const info = classifyError(error);
+        recordError({
+            component: 'agent',
+            provider: resolveProviderName(null, ''),
+            model: promptContext.model || null,
+            status: info.status,
+            category: 'agent_error',
+            summary: `Mention pipeline error (${info.category}): ${info.summary}`
+        });
         if (debugMode && debugMode !== 'off') {
             await channel.send(`**Error**: ${error.message}`).catch(() => { });
         }

@@ -15,8 +15,19 @@ import { GeminiChatAdapter } from '../services/ai/GeminiChatAdapter.js';
 import { handleMention } from '../handlers/mentionHandler.js';
 import { getSystemMessage } from '../utils/agentManager.js';
 import { debugChannels } from '../commands/debug.js';
-import { getWebSearch, setWebSearch } from '../utils/configStore.js';
-import { validateImageAttachment, normalizeImageMimeType, MAX_IMAGE_SIZE } from '../services/media/mediaProcessor.js';
+import { getWebSearch, setWebSearch, getPersonality, setPersonality } from '../utils/configStore.js';
+import { validateImageAttachment, normalizeImageMimeType, MAX_IMAGE_SIZE, summarizeYouTubeVideo } from '../services/media/mediaProcessor.js';
+import {
+    MAX_ENTRIES,
+    MAX_SUMMARY_LENGTH,
+    sanitizeText,
+    classifyError,
+    recordError,
+    getRecentErrors,
+    getStoredErrorCount,
+    clearRecentErrors
+} from '../utils/errorStore.js';
+import { getToolDefinitions, executeTool } from '../utils/tools/registry.js';
 
 const BOT_ID = 'lumi-bot-id';
 const botUser = { id: BOT_ID, tag: 'Lumi#1337', username: 'Lumi' };
@@ -1274,6 +1285,326 @@ await test('Pipeline respeta toggle web_search, expone Grounding en debug full y
         console.log = origLog;
         setWebSearch(prevWebSearch);
         ChatProviderFactory.createProvider = realCreateProvider;
+    }
+});
+
+// ============================================================================
+// 11. RECENT ERRORS STORE & TOOL (LUMI-019)
+// ============================================================================
+
+await test('errorStore aplica evicción FIFO (30 entradas), orden descendente y redacción de secretos/PII', async () => {
+    clearRecentErrors();
+    try {
+        for (let i = 1; i <= MAX_ENTRIES + 5; i++) {
+            recordError({
+                component: i % 2 === 0 ? 'tool' : 'agent',
+                provider: 'Gemini',
+                model: 'gemini-4-hydrogen',
+                status: 503,
+                category: 'overloaded',
+                summary: `Error entry #${i}`
+            });
+        }
+        assert.equal(getStoredErrorCount(), MAX_ENTRIES, 'no debe exceder MAX_ENTRIES');
+        const latest = getRecentErrors({ limit: 15 });
+        assert.equal(latest.length, 15, 'debe respetar el tope máximo de 15');
+        assert.equal(latest[0].summary, `Error entry #${MAX_ENTRIES + 5}`, 'debe devolver el más reciente primero');
+        assert.equal(latest[14].summary, `Error entry #${MAX_ENTRIES - 9}`);
+
+        // Verificar redacción de secretos, colapso de líneas y truncado <= 240
+        const secretPayload =
+            'Failed calling https://api.klipy.com/v2/search?q=cat&key=SUPERSECRET123&token=TOK999&hm=HASH123\n' +
+            'with AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz1234 gsk_abcdefghijklmnopqrstuvwx sk-proj-1234567890abcdefghij\n' +
+            'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig x-goog-api-key: MYGOOGKEY123 ' +
+            'MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0.AbCdEf.abcdefghijklmnopqrstuvwxyz123456 ' +
+            'X'.repeat(300);
+        const sanitized = sanitizeText(secretPayload);
+        assert.equal(sanitized.includes('\n'), false, 'debe colapsar saltos de línea');
+        assert.ok(sanitized.length <= MAX_SUMMARY_LENGTH, `debe truncar a <= ${MAX_SUMMARY_LENGTH} chars`);
+        for (const leaked of ['SUPERSECRET123', 'TOK999', 'HASH123', 'AIzaSy', 'gsk_abcd', 'sk-proj-', 'eyJhbGci', 'MYGOOGKEY123', 'MTIzNDU2']) {
+            assert.equal(sanitized.includes(leaked), false, `no debe filtrar secreto: ${leaked}`);
+        }
+        assert.ok(sanitized.includes('[REDACTED]'), 'debe incluir marcador [REDACTED]');
+
+        // Verificar clasificación y unwrap de JSON anidado de @google/genai
+        const nestedErr = new Error('{"error":{"code":429,"message":"Quota exceeded for key=AIzaSySecretKeyValue1234567890","status":"RESOURCE_EXHAUSTED"}}');
+        const classified = classifyError(nestedErr);
+        assert.equal(classified.status, 429);
+        assert.equal(classified.category, 'rate_limit');
+        assert.ok(classified.summary.includes('Quota exceeded'));
+        assert.equal(classified.summary.includes('AIzaSy'), false);
+    } finally {
+        clearRecentErrors();
+    }
+});
+
+await test('GeminiChatAdapter registra grounding_fallback 400 y fallos de media sin filtrar filename/URL', async () => {
+    clearRecentErrors();
+    const origFetch = globalThis.fetch;
+    try {
+        const adapter = new GeminiChatAdapter({ apiKey: 'test-key' });
+        let calls = 0;
+        adapter.client = {
+            models: {
+                generateContent: async () => {
+                    calls++;
+                    if (calls === 1) {
+                        const err = new Error('{"error":{"code":400,"message":"Tool use with google_search and function_declarations is unsupported","status":"INVALID_ARGUMENT"}}');
+                        err.status = 400;
+                        throw err;
+                    }
+                    return { text: '<MESSAGE><TEXT_CONTENT>ok</TEXT_CONTENT></MESSAGE>', usageMetadata: {}, candidates: [] };
+                }
+            }
+        };
+
+        globalThis.fetch = async () => ({ ok: false, status: 404 });
+
+        await adapter.complete([{
+            role: 'user',
+            content: 'mensaje privado del usuario',
+            mediaAttachments: [{
+                type: 'image',
+                url: 'https://cdn.discordapp.com/attachments/1/2/secreto_privado.png?ex=aaa&is=bbb&hm=ccc',
+                mimeType: 'image/png',
+                filename: 'secreto_privado.png',
+                size: 1234
+            }]
+        }], {
+            model: 'gemini-3.5-flash-lite',
+            tools: [{ function: { name: 'rng_tool', description: 'Roll', parameters: { type: 'object', properties: {} } } }],
+            toolChoice: 'auto',
+            webSearch: true
+        });
+
+        const errors = getRecentErrors({ limit: 10 });
+        assert.equal(errors.length, 2, 'debe registrar fallo de imagen y grounding_fallback');
+        const groundingErr = errors.find(e => e.category === 'grounding_fallback');
+        const mediaErr = errors.find(e => e.component === 'media');
+        assert.ok(groundingErr, 'debe registrar grounding_fallback');
+        assert.equal(groundingErr.component, 'gemini');
+        assert.equal(groundingErr.status, 400);
+        assert.ok(mediaErr, 'debe registrar error de media');
+        assert.equal(mediaErr.status, 404);
+        assert.equal(mediaErr.summary.includes('secreto_privado.png'), false, 'no debe filtrar filename');
+        assert.equal(mediaErr.summary.includes('cdn.discordapp.com'), false, 'no debe filtrar URL');
+        assert.equal(mediaErr.summary.includes('mensaje privado'), false, 'no debe filtrar contenido del usuario');
+    } finally {
+        globalThis.fetch = origFetch;
+        clearRecentErrors();
+    }
+});
+
+await test('mentionHandler registra model_fallback sin duplicar, agent_error y tool_error (parse, throw, JSON error)', async () => {
+    clearRecentErrors();
+    try {
+        // 1. Model fallback vía GeminiChatAdapter real (verifica no-duplicación)
+        const realAdapter = new GeminiChatAdapter({ apiKey: 'test-key' });
+        let geminiCalls = 0;
+        realAdapter.client = {
+            models: {
+                generateContent: async ({ model }) => {
+                    geminiCalls++;
+                    if (geminiCalls === 1) {
+                        const err = new Error('{"error":{"code":429,"message":"Quota exceeded","status":"RESOURCE_EXHAUSTED"}}');
+                        err.status = 429;
+                        throw err;
+                    }
+                    return {
+                        text: '<MESSAGE><TEXT_CONTENT>Respondido con fallback</TEXT_CONTENT></MESSAGE>',
+                        usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+                        candidates: [],
+                        model
+                    };
+                }
+            }
+        };
+        ChatProviderFactory.createProvider = () => realAdapter;
+        const ch1 = createMockChannel({ history: [] });
+        await handleMention(createMockMessage({ content: '<@lumi-bot-id> hola secreto', mentionsBot: true, channel: ch1 }));
+
+        const fallbackErrors = getRecentErrors({ limit: 10 });
+        assert.equal(fallbackErrors.length, 1, 'no debe duplicar el 429 entre GeminiChatAdapter y mentionHandler');
+        assert.equal(fallbackErrors[0].component, 'agent');
+        assert.equal(fallbackErrors[0].category, 'model_fallback');
+        assert.equal(fallbackErrors[0].provider, 'Gemini');
+        assert.equal(fallbackErrors[0].status, 429);
+        assert.equal(fallbackErrors[0].summary.includes('hola secreto'), false);
+
+        // 2. Tool errors: invalid JSON args, unknown tool throw, and structured { error } return
+        clearRecentErrors();
+        const fakeToolErrors = createFakeProvider([
+            {
+                content: '',
+                toolCalls: [
+                    { id: 't1', function: { name: 'rng_tool', arguments: '{bad json "secret_arg":"nope"' } },
+                    { id: 't2', function: { name: 'nonexistent_tool', arguments: '{"prompt":"secreto"}' } },
+                    { id: 't3', function: { name: 'rng_tool', arguments: '{"action":"PICK","options":[]}' } }
+                ]
+            },
+            {
+                content: '<MESSAGE><TEXT_CONTENT>Listo</TEXT_CONTENT></MESSAGE>'
+            }
+        ]);
+        ChatProviderFactory.createProvider = () => fakeToolErrors;
+        const ch2 = createMockChannel({ history: [] });
+        await handleMention(createMockMessage({ content: '<@lumi-bot-id> prueba tools', mentionsBot: true, channel: ch2 }));
+
+        const toolErrors = getRecentErrors({ limit: 10, component: 'tool' });
+        assert.equal(toolErrors.length, 3, 'debe registrar parse error, throw y retorno JSON { error }');
+        for (const te of toolErrors) {
+            assert.equal(te.category, 'tool_error');
+            assert.equal(te.summary.includes('secret_arg'), false, 'no debe guardar argumentos del usuario');
+            assert.equal(te.summary.includes('secreto'), false, 'no debe guardar argumentos del usuario');
+        }
+
+        // 3. Error irrecuperable del agente (401 no retryable)
+        clearRecentErrors();
+        const failingProvider = {
+            complete: async () => {
+                const err = new Error('Invalid API key AIzaSySecretKey123456789012345');
+                err.status = 401;
+                throw err;
+            }
+        };
+        ChatProviderFactory.createProvider = () => failingProvider;
+        const ch3 = createMockChannel({ history: [] });
+        await handleMention(createMockMessage({ content: '<@lumi-bot-id> falla', mentionsBot: true, channel: ch3 }));
+
+        const unrecErrors = getRecentErrors({ limit: 5, component: 'agent' });
+        assert.equal(unrecErrors.length, 1);
+        assert.equal(unrecErrors[0].category, 'agent_error');
+        assert.equal(unrecErrors[0].status, 401);
+        assert.equal(unrecErrors[0].summary.includes('AIzaSy'), false);
+    } finally {
+        ChatProviderFactory.createProvider = realCreateProvider;
+        clearRecentErrors();
+    }
+});
+
+await test('mediaProcessor.summarizeYouTubeVideo registra fallo final sin filtrar la URL del video', async () => {
+    clearRecentErrors();
+    try {
+        const fakeClient = {
+            models: {
+                generateContent: async () => {
+                    const err = new Error('Service unavailable for https://youtube.com/watch?v=PrivateVid123&key=SECRETKEY999');
+                    err.status = 503;
+                    throw err;
+                }
+            }
+        };
+        await assert.rejects(
+            () => summarizeYouTubeVideo('https://youtube.com/watch?v=PrivateVid123', {
+                client: fakeClient,
+                maxRetries: 2,
+                retryDelayMs: () => 0
+            })
+        );
+
+        const mediaErrors = getRecentErrors({ limit: 5, component: 'media' });
+        assert.equal(mediaErrors.length, 1, 'debe registrar exactamente un fallo final tras agotar reintentos');
+        assert.equal(mediaErrors[0].provider, 'Gemini');
+        assert.equal(mediaErrors[0].model, 'gemini-3.5-flash-lite');
+        assert.equal(mediaErrors[0].status, 503);
+        assert.equal(mediaErrors[0].summary.includes('SECRETKEY999'), false, 'debe redactar secretos en query params');
+        assert.equal(mediaErrors[0].summary.includes('PrivateVid123'), false, 'no debe filtrar la URL del video de YouTube');
+    } finally {
+        clearRecentErrors();
+    }
+});
+
+await test('recent_errors_tool está registrado sin required, respeta clamping/filtros y funciona E2E en handleMention', async () => {
+    clearRecentErrors();
+    try {
+        const defs = getToolDefinitions();
+        const def = defs.find(d => d.function?.name === 'recent_errors_tool');
+        assert.ok(def, 'recent_errors_tool debe estar registrado en registry.js');
+        assert.equal('required' in def.function.parameters, false, 'no debe declarar required para compatibilidad multi-proveedor');
+
+        // Estado vacío
+        const emptyRes = JSON.parse(await executeTool('recent_errors_tool', {}));
+        assert.equal(emptyRes.count, 0);
+        assert.ok(emptyRes.note, 'debe incluir nota cuando no hay errores');
+
+        // Componente inválido
+        const invalidCompRes = JSON.parse(await executeTool('recent_errors_tool', { component: 'shell' }));
+        assert.equal(invalidCompRes.count, 0);
+        assert.ok(invalidCompRes.note.includes('Invalid component filter'));
+
+        // Poblar y verificar clamping (<1 y >15) y filtro por component
+        for (let i = 1; i <= 20; i++) {
+            recordError({ component: i <= 18 ? 'agent' : 'gemini', summary: `Err ${i}`, status: 503 });
+        }
+        const clampedMax = JSON.parse(await executeTool('recent_errors_tool', { limit: 99 }));
+        assert.equal(clampedMax.count, 15, 'limit > 15 debe clampearse a 15');
+        const clampedMin = JSON.parse(await executeTool('recent_errors_tool', { limit: 0 }));
+        assert.equal(clampedMin.count, 1, 'limit < 1 debe clampearse a 1');
+        const filteredGemini = JSON.parse(await executeTool('recent_errors_tool', { component: 'gemini', limit: 10 }));
+        assert.equal(filteredGemini.count, 2);
+        assert.ok(filteredGemini.errors.every(e => e.component === 'gemini'));
+
+        // Flujo E2E vía handleMention
+        const fake = createFakeProvider([
+            {
+                content: '',
+                toolCalls: [{ id: 'diag-1', function: { name: 'recent_errors_tool', arguments: '{"limit":2,"component":"gemini"}' } }]
+            },
+            {
+                content: '<MESSAGE><TEXT_CONTENT>Hubo 2 errores recientes en Gemini.</TEXT_CONTENT></MESSAGE>'
+            }
+        ]);
+        ChatProviderFactory.createProvider = () => fake;
+        const channel = createMockChannel({ history: [] });
+        await handleMention(createMockMessage({ content: '<@lumi-bot-id> que paso recien?', mentionsBot: true, channel }));
+
+        assert.equal(fake.calls.length, 2, 'debe completar la llamada de tool y la respuesta final');
+        const toolMsg = fake.calls[1].messages.find(m => m.role === 'tool' && m.name === 'recent_errors_tool');
+        assert.ok(toolMsg, 'debe inyectar el resultado de recent_errors_tool en el historial del agente');
+        const toolPayload = JSON.parse(toolMsg.content);
+        assert.equal(toolPayload.count, 2);
+        assert.equal(toolPayload.component, 'gemini');
+        assert.ok(channel.sent.some(m => m.content?.includes('Hubo 2 errores recientes en Gemini.')));
+    } finally {
+        ChatProviderFactory.createProvider = realCreateProvider;
+        clearRecentErrors();
+    }
+});
+
+await test('getSystemMessage documenta recent_errors_tool en el prefijo estático antes de personalidad y emojis (LUMI-017)', async () => {
+    const prevPersonality = getPersonality();
+    try {
+        setPersonality('Regla dinámica temporal para test de prefijo.');
+
+        const emojiItems = [{ name: 'pepe_test' }];
+        const mockGuild = {
+            id: 'guild-cache-test',
+            emojis: {
+                cache: {
+                    size: emojiItems.length,
+                    map: (fn) => emojiItems.map(fn)
+                },
+                fetch: async () => emojiItems
+            }
+        };
+
+        const lumiPrompt = await getSystemMessage({ persona: 'lumi', guild: mockGuild });
+        const lumiToolIdx = lumiPrompt.indexOf('recent_errors_tool');
+        const lumiHeadingIdx = lumiPrompt.indexOf('## USO DE HERRAMIENTAS (GIFs)');
+        const lumiPersIdx = lumiPrompt.indexOf('### REGLAS DE PERSONALIDAD ADICIONALES:');
+        const lumiEmojiIdx = lumiPrompt.indexOf('## EMOJIS DISPONIBLES');
+        assert.ok(lumiHeadingIdx > 0, 'debe preservar el encabezado de LUMI-017');
+        assert.ok(lumiToolIdx > lumiHeadingIdx, 'recent_errors_tool debe estar dentro del bloque estático de herramientas');
+        assert.ok(lumiToolIdx < lumiPersIdx, 'recent_errors_tool debe preceder a getPersonality()');
+        assert.ok(lumiPersIdx < lumiEmojiIdx, 'getPersonality() debe preceder a emojis');
+
+        const assistantPrompt = await getSystemMessage({ persona: 'assistant' });
+        const asstToolIdx = assistantPrompt.indexOf('recent_errors_tool');
+        const asstPersIdx = assistantPrompt.indexOf('### INSTRUCCIONES ADICIONALES DEL ADMINISTRADOR:');
+        assert.ok(asstToolIdx > 0, 'assistant debe documentar recent_errors_tool');
+        assert.ok(asstToolIdx < asstPersIdx, 'recent_errors_tool debe preceder a instrucciones dinámicas en assistant');
+    } finally {
+        setPersonality(prevPersonality);
     }
 });
 

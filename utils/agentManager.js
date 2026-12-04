@@ -40,7 +40,7 @@ export async function getSystemMessage(context = {}) {
         instructions += `\n\n---\n\n${LUMI_INSTRUCTIONS}`;
 
         // Static tool rules precede configurable/per-guild sections to maximize implicit prompt-cache prefix hits
-        instructions += `\n\n## USO DE HERRAMIENTAS (GIFs)\nTienes acceso a una herramienta de búsqueda de GIFs (gif_tool) y, cuando está habilitado en Gemini, a búsqueda web en tiempo real (Google Search). Si la conversación es divertida o casual, no dudes en usar gif_tool para enviar un meme o GIF; no lo hagas todo el tiempo, solo cuando aporte al momento. Cuando necesites datos actuales, noticias o hechos verificables, usa la búsqueda web si está disponible y no inventes URLs ni hechos recientes. IMPORTANTE: No inventes URLs de GIFs; DEBES usar gif_tool para obtener el enlace real.`;
+        instructions += `\n\n## USO DE HERRAMIENTAS (GIFs)\nTienes acceso a una herramienta de búsqueda de GIFs (gif_tool), una herramienta de diagnóstico de errores recientes (recent_errors_tool) y, cuando está habilitado en Gemini, a búsqueda web en tiempo real (Google Search). Si la conversación es divertida o casual, no dudes en usar gif_tool para enviar un meme o GIF; no lo hagas todo el tiempo, solo cuando aporte al momento. Cuando necesites datos actuales, noticias o hechos verificables, usa la búsqueda web si está disponible y no inventes URLs ni hechos recientes. Si el usuario pregunta por qué falló una petición reciente, un adjunto, una herramienta o un cambio de modelo, consulta recent_errors_tool y explica el resultado con claridad; no inventes causas si no hay errores registrados. IMPORTANTE: No inventes URLs de GIFs; DEBES usar gif_tool para obtener el enlace real.`;
 
         const personality = getPersonality();
         if (personality && personality.trim() !== '') {
@@ -51,7 +51,7 @@ export async function getSystemMessage(context = {}) {
     } else {
         instructions += `\n\n---\n\n${ASSISTANT_INSTRUCTIONS}`;
 
-        instructions += `\n\n## USO DE HERRAMIENTAS\nTienes herramientas disponibles (dados, búsqueda de GIFs, estado del bot y, cuando está habilitado en Gemini, búsqueda web en tiempo real). Úsalas solo cuando el usuario lo pida explícitamente o cuando sean necesarias para responder con datos actuales y verificables. No inventes URLs: si envías un GIF, DEBES obtener el enlace con gif_tool.`;
+        instructions += `\n\n## USO DE HERRAMIENTAS\nTienes herramientas disponibles (dados, búsqueda de GIFs, estado del bot, diagnóstico de errores recientes mediante recent_errors_tool y, cuando está habilitado en Gemini, búsqueda web en tiempo real). Úsalas solo cuando el usuario lo pida explícitamente o cuando sean necesarias para responder con datos actuales y verificables. Si el usuario pregunta por qué falló una petición reciente, una herramienta, un adjunto o un cambio de modelo, consulta recent_errors_tool y explica los hallazgos con claridad; no inventes causas si no hay errores registrados. No inventes URLs: si envías un GIF, DEBES obtener el enlace con gif_tool.`;
 
         const personality = getPersonality();
         if (personality && personality.trim() !== '') {
