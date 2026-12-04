@@ -26,7 +26,7 @@ el proveedor con `<provider>`.
 ```xml
 <config>
   <provider>gemini</provider>               <!-- gemini | groq | mistral -->
-  <model>gemini-3.7-flash</model>           <!-- Modelo que responde -->
+  <model>gemini-4-hydrogen</model>          <!-- Modelo que responde -->
   <temperature>0.7</temperature>
   <persona>assistant</persona>              <!-- assistant | lumi -->
   <context_limit>20</context_limit>         <!-- Mensajes previos leídos como contexto -->
@@ -59,20 +59,20 @@ CHAT_PROVIDER=gemini   # Solo si no hay config.xml
 
 | Modelo | Velocidad | Calidad | Multimodal | Notas |
 |--------|-----------|---------|------------|-------|
-| `gemini-3.7-flash` | ⚡⚡⚡ | ⭐⭐⭐⭐⭐ | ✅ Texto, imagen, video, audio y PDF | **Recomendado producción** |
-| `gemini-3.1-flash-lite` | ⚡⚡⚡⚡ | ⭐⭐⭐ | ✅ | Respaldo eficiente |
-| `gemini-2.5-flash` | ⚡⚡⚡ | ⭐⭐⭐⭐ | ✅ Audio, imagen | Compatibilidad anterior |
-| `gemini-2.5-flash-lite` | ⚡⚡⚡⚡ | ⭐⭐⭐ | ✅ | Más barato, menor calidad |
-| `gemini-2.5-pro` | ⚡⚡ | ⭐⭐⭐⭐⭐ | ✅ | Máxima calidad, más lento |
-| `gemini-2.0-flash` | ⚡⚡⚡ | ⭐⭐⭐⭐ | ✅ | Estable, sin preview |
+| `gemini-4-hydrogen` | ⚡⚡ | ⭐⭐⭐⭐⭐ | ✅ Texto, imagen, video, audio y PDF | **Recomendado producción (free tier)** |
+| `gemini-3.8-flash` | ⚡⚡⚡ | ⭐⭐⭐⭐⭐ | ✅ | Primer respaldo Flash |
+| `gemini-3.7-flash` | ⚡⚡⚡ | ⭐⭐⭐⭐ | ✅ | Alternativa Flash anterior |
+| `gemini-3.5-flash-lite` | ⚡⚡⚡⚡ | ⭐⭐⭐⭐ | ✅ | Respaldo rápido (~1 s), también usado para resúmenes de YouTube |
+| `gemini-3.1-flash-lite` | ⚡⚡⚡⚡ | ⭐⭐⭐ | ✅ | Último respaldo Lite |
+| `gemini-2.5-pro` | ⚡⚡ | ⭐⭐⭐⭐⭐ | ✅ | Opción manual (revisar cuota) |
 
-Lumi usa `thinkingLevel: low` con Gemini 3.7 para mantener baja latencia y
-consumo en conversaciones y llamadas a herramientas del bot. Cada request de
-3.7 tiene un timeout de 15 segundos y hasta dos intentos antes de permitir el
-fallback configurado.
+Lumi usa `thinkingLevel: low` y muestreo gestionado por el modelo (omitiendo `temperature`)
+con `gemini-4-hydrogen` y Gemini `3.7`/`3.8` Flash para mantener baja latencia y consumo en
+conversaciones y llamadas a herramientas del bot. Cada request tiene un timeout de **25 segundos**
+para `gemini-4-hydrogen` y **15 segundos** para `gemini-3.7`/`3.8`, con hasta dos intentos antes
+de activar el fallback automático.
 
 > **Modelos experimentales** (pueden no estar disponibles):
-> - `gemini-3.1-flash-lite-preview` — preview, cuota muy limitada
 > - `gemini-3-flash-preview` — preview
 
 ---
@@ -107,7 +107,7 @@ Opción legacy, menos mantenida en el bot. No recomendada para uso principal.
 
 ```xml
 <provider>gemini</provider>
-<model>gemini-3.7-flash</model>
+<model>gemini-4-hydrogen</model>
 ```
 
 ### Fallback sin cuota Gemini — Groq
@@ -128,11 +128,11 @@ Opción legacy, menos mantenida en el bot. No recomendada para uso principal.
 
 ## Fallback automático
 
-Si el modelo configurado devuelve 429 (cuota agotada) o 503 (saturado), el agente reintenta la
+Si el modelo configurado devuelve `429` (cuota agotada), `503` (saturado), `504` (`DEADLINE_EXCEEDED`) o un timeout/abort, el agente reintenta la
 misma iteración con el siguiente modelo de la cadena:
 
 ```
-[modelo configurado] → gemini-3.1-flash-lite → gemini-2.5-flash → gemini-2.5-flash-lite
+[modelo configurado] → gemini-3.8-flash → gemini-3.5-flash-lite → gemini-3.1-flash-lite
 ```
 
 La cadena está en `FALLBACK_MODELS`, al inicio de `handlers/mentionHandler.js`. El fallback ocurre
