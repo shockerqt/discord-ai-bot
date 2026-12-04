@@ -1,5 +1,6 @@
 import { GoogleGenAI } from '@google/genai';
 import dotenv from 'dotenv';
+import { recordError, classifyError } from '../../utils/errorStore.js';
 dotenv.config();
 
 const genAI = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
@@ -119,15 +120,19 @@ export function validateAndNormalizeImage(attachment) {
  * @param {string} url - URL del video de YouTube
  * @returns {Promise<string>} - Resumen textual del video
  */
-export async function summarizeYouTubeVideo(url) {
+export async function summarizeYouTubeVideo(url, {
+    client = genAI,
+    maxRetries = 3,
+    retryDelayMs = (attempt) => attempt * 3000
+} = {}) {
     console.log(`[MediaProcessor] Starting background summary for: ${url}`);
-    const MAX_RETRIES = 3;
-    
-    for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+    const model = 'gemini-3.5-flash-lite';
+
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
         try {
             console.log(`[MediaProcessor] Attempt ${attempt} for: ${url}`);
-            const response = await genAI.models.generateContent({
-                model: "gemini-3.5-flash-lite",
+            const response = await client.models.generateContent({
+                model,
                 contents: [
                     { role: 'user', parts: [
                         { text: "Por favor, analiza este video y extrae una transcripción detallada de los puntos clave y un resumen estructurado. Sé preciso y responde en español." },
@@ -154,14 +159,24 @@ export async function summarizeYouTubeVideo(url) {
                 || msgLower.includes('"code":504')
                 || msgLower.includes('deadline_exceeded')
                 || msgLower.includes('timeout');
-            if (isRetryable && attempt < MAX_RETRIES) {
-                const delay = attempt * 3000; // 3s, 6s
+            if (isRetryable && attempt < maxRetries) {
+                const delay = retryDelayMs(attempt); // 3s, 6s by default
                 console.warn(`[MediaProcessor] ${status || 503} error on attempt ${attempt}, retrying in ${delay}ms...`);
                 await new Promise(r => setTimeout(r, delay));
                 continue;
             }
             
             console.error(`[MediaProcessor] Error summarizing video ${url}:`, error.message);
+            const info = classifyError(error);
+            const safeReason = info.summary.replace(/https?:\/\/\S+/gi, '[URL]');
+            recordError({
+                component: 'media',
+                provider: 'Gemini',
+                model,
+                status: info.status,
+                category: info.category === 'unknown_error' ? 'media_error' : info.category,
+                summary: `YouTube video summarization failed: ${safeReason}`
+            });
             throw error;
         }
     }

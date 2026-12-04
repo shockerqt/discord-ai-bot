@@ -1,5 +1,6 @@
 import { GoogleGenAI } from '@google/genai';
 import { ChatCompletionProvider } from './ChatCompletionProvider.js';
+import { recordError, classifyError } from '../../utils/errorStore.js';
 
 export class GeminiChatAdapter extends ChatCompletionProvider {
     constructor(config) {
@@ -14,7 +15,7 @@ export class GeminiChatAdapter extends ChatCompletionProvider {
      * Tool messages need special handling.
      * Now async to support downloading audio attachments.
      */
-    async _transformMessages(messages) {
+    async _transformMessages(messages, model = null) {
         const systemMessages = [];
         const contents = [];
 
@@ -107,6 +108,15 @@ export class GeminiChatAdapter extends ChatCompletionProvider {
                             }
                         } catch (err) {
                             console.error(`[GeminiAdapter] Failed to resolve audio ${media.filename}:`, err.message);
+                            const info = classifyError(err);
+                            recordError({
+                                component: 'media',
+                                provider: 'Gemini',
+                                model,
+                                status: info.status,
+                                category: info.category === 'unknown_error' ? 'media_error' : info.category,
+                                summary: `Audio attachment resolution failed: ${info.summary}`
+                            });
                             // Graceful degradation: add a text note so Lumi knows
                             parts.push({ text: `[Audio adjunto: ${media.filename} — no se pudo procesar]` });
                         }
@@ -119,6 +129,15 @@ export class GeminiChatAdapter extends ChatCompletionProvider {
                             }
                         } catch (err) {
                             console.error(`[GeminiAdapter] Failed to resolve image ${media.filename}:`, err.message);
+                            const info = classifyError(err);
+                            recordError({
+                                component: 'media',
+                                provider: 'Gemini',
+                                model,
+                                status: info.status,
+                                category: info.category === 'unknown_error' ? 'media_error' : info.category,
+                                summary: `Image attachment resolution failed: ${info.summary}`
+                            });
                             // Graceful degradation: add a text note so Lumi knows
                             parts.push({ text: `[Imagen adjunta: ${media.filename} — no se pudo procesar]` });
                         }
@@ -343,7 +362,7 @@ export class GeminiChatAdapter extends ChatCompletionProvider {
             frequencyPenalty
         } = options;
 
-        const { systemInstruction, contents } = await this._transformMessages(messages);
+        const { systemInstruction, contents } = await this._transformMessages(messages, model);
         const geminiTools = this._transformTools(tools);
 
         const config = {};
@@ -442,6 +461,15 @@ export class GeminiChatAdapter extends ChatCompletionProvider {
                 lastError = error;
                 if (groundingEnabled && !groundingFallback && this._isCombinedToolsUnsupportedError(error)) {
                     console.warn(`[GeminiAdapter] Model ${model} rejected googleSearch tool combination; retrying without googleSearch.`);
+                    const info = classifyError(error);
+                    recordError({
+                        component: 'gemini',
+                        provider: 'Gemini',
+                        model,
+                        status: info.status ?? 400,
+                        category: 'grounding_fallback',
+                        summary: `Model ${model} rejected combined googleSearch + tools; retried without googleSearch (${info.summary})`
+                    });
                     groundingEnabled = false;
                     groundingFallback = true;
                     if (geminiTools) {
