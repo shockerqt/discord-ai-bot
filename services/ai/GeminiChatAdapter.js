@@ -447,12 +447,16 @@ export class GeminiChatAdapter extends ChatCompletionProvider {
                     ...this._extractGroundingMetadata(response),
                     fallback: groundingFallback
                 };
+                const finishReason = response.candidates?.[0]?.finishReason
+                    || response.promptFeedback?.blockReason
+                    || null;
 
                 return {
                     content: text,
                     toolCalls,
                     usage,
                     grounding,
+                    finishReason,
                     provider: 'Gemini',
                     model,
                     rawResponse: response
