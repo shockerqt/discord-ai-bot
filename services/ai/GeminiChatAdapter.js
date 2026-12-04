@@ -279,7 +279,7 @@ export class GeminiChatAdapter extends ChatCompletionProvider {
      */
     async complete(messages, options = {}) {
         const {
-            model = 'gemini-3.7-flash',
+            model = 'gemini-4-hydrogen',
             temperature,
             maxTokens,
             tools,
@@ -292,15 +292,16 @@ export class GeminiChatAdapter extends ChatCompletionProvider {
         const geminiTools = this._transformTools(tools);
 
         const config = {};
-        // Gemini 3.7 uses model-managed sampling. Omit legacy controls for the
-        // current production family while preserving them for older fallbacks.
-        const usesModelManagedSampling = /^gemini-3\.7(?:-|$)/.test(model);
+        // Gemini 4 and Gemini 3.7/3.8 use model-managed sampling. Omit legacy
+        // temperature for these families while preserving it for older fallbacks.
+        const isGemini4 = /^gemini-4(?:-|$)/.test(model);
+        const usesModelManagedSampling = /^gemini-(?:4|3\.[78])(?:-|$)/.test(model);
         if (temperature !== undefined && !usesModelManagedSampling) {
             config.temperature = temperature;
         }
         if (usesModelManagedSampling) {
             config.thinkingConfig = { thinkingLevel: 'low' };
-            config.httpOptions = { timeout: 15000 };
+            config.httpOptions = { timeout: isGemini4 ? 25000 : 15000 };
         }
         if (maxTokens !== undefined) config.maxOutputTokens = maxTokens;
         // presencePenalty and frequencyPenalty are NOT supported by Gemini/Gemma models
@@ -367,18 +368,23 @@ export class GeminiChatAdapter extends ChatCompletionProvider {
             } catch (error) {
                 lastError = error;
                 const status = error?.status || error?.httpStatus;
-                // Retry on 500 (internal server error) or 503 (service unavailable/high demand) with exponential backoff
+                const msgLower = (error?.message || '').toLowerCase();
+                // Retry on 500, 503, 504, or client/API timeout/abort with backoff
                 const isTimeout = error?.name === 'AbortError'
                     || error?.code === 'ETIMEDOUT'
-                    || error?.message?.toLowerCase().includes('timeout');
+                    || status === 504
+                    || msgLower.includes('timeout')
+                    || msgLower.includes('deadline_exceeded')
+                    || msgLower.includes('abort')
+                    || msgLower.includes('"code":504');
                 if ((status === 500 || status === 503 || isTimeout || error?.message?.includes('"code":500') || error?.message?.includes('"code":503')) && attempt < MAX_RETRIES) {
-                    const delay = attempt * 2000; // Increased delay for 503s
-                    console.warn(`[GeminiAdapter] ${status || 500} error on attempt ${attempt}, retrying in ${delay}ms...`);
+                    const delay = attempt * 2000; // Increased delay for 503/504s
+                    console.warn(`[GeminiAdapter] ${status || 503} error on attempt ${attempt}, retrying in ${delay}ms...`);
                     await new Promise(r => setTimeout(r, delay));
                     continue;
                 }
                 console.error('[GeminiAdapter] Error:', error);
-                if (isTimeout && !error.httpStatus) error.httpStatus = 503;
+                if (isTimeout && !error.httpStatus) error.httpStatus = status === 504 ? 504 : 503;
                 throw error;
             }
         }

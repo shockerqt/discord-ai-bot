@@ -17,7 +17,7 @@ import { summarizeYouTubeVideo, validateImageAttachment } from '../services/medi
 const MAX_TOOL_ITERATIONS = 10;
 
 // Modelos de respaldo si el principal se queda sin cuota o está sobrecargado
-const FALLBACK_MODELS = ['gemini-3.1-flash-lite', 'gemini-2.5-flash', 'gemini-2.5-flash-lite'];
+const FALLBACK_MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
 
 // ============================================================================
 // DEBUG
@@ -182,10 +182,16 @@ async function callAgent(history, context = {}) {
 function shouldFallback(error) {
     const status = error?.status || error?.httpStatus;
     const message = (error?.message || '').toLowerCase();
-    return status === 429 || status === 503
+    return status === 429 || status === 503 || status === 504
+        || error?.name === 'AbortError'
+        || error?.code === 'ETIMEDOUT'
         || message.includes('resource_exhausted')
         || message.includes('"code":429')
         || message.includes('"code":503')
+        || message.includes('"code":504')
+        || message.includes('deadline_exceeded')
+        || message.includes('timeout')
+        || message.includes('abort')
         || message.includes('quota')
         || message.includes('high demand')
         || message.includes('overloaded');

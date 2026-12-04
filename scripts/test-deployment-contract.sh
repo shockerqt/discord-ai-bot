@@ -33,11 +33,16 @@ assert_contains "$WORKFLOW" 'echo "KLIPY_API_KEY=$KLIPY_API_KEY"'
 assert_contains "$APPLICATION" "const HOST = process.env.HOST || '127.0.0.1';"
 assert_contains "$APPLICATION" "app.get('/healthz'"
 assert_contains "$APPLICATION" "app.listen(PORT, HOST"
-assert_contains "$CONFIG_SAMPLE" "<model>gemini-3.7-flash</model>"
-assert_contains "$CONFIG_STORE" "model: 'gemini-3.7-flash'"
+assert_contains "$CONFIG_SAMPLE" "<model>gemini-4-hydrogen</model>"
+assert_contains "$CONFIG_STORE" "model: 'gemini-4-hydrogen'"
 
-if grep -Eq 'gemini-3\.(5|6)-flash' "$CONFIG_SAMPLE" "$CONFIG_STORE" "$REPOSITORY_ROOT/commands/configure.js" "$REPOSITORY_ROOT/public/index.html"; then
-  echo "retired Gemini 3.5/3.6 choice remains in active configuration" >&2
+if grep -Eq 'gemini-3\.(5|6)-flash([^a-z0-9-]|$)' "$CONFIG_SAMPLE" "$CONFIG_STORE" "$REPOSITORY_ROOT/commands/configure.js" "$REPOSITORY_ROOT/public/index.html"; then
+  echo "retired Gemini 3.5/3.6 non-lite choice remains in active configuration" >&2
+  exit 1
+fi
+
+if grep -Eq 'gemini-2\.5-flash(-lite)?([^a-z0-9-]|$)|gemma-3-27b-it' "$CONFIG_SAMPLE" "$CONFIG_STORE" "$REPOSITORY_ROOT/commands/configure.js" "$REPOSITORY_ROOT/public/index.html" "$REPOSITORY_ROOT/handlers/mentionHandler.js" "$REPOSITORY_ROOT/services/media/mediaProcessor.js"; then
+  echo "retired 404 Gemini 2.5 / Gemma model remains in active configuration or runtime paths" >&2
   exit 1
 fi
 

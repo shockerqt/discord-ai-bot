@@ -276,7 +276,7 @@ await test('Trata NULL como ausencia de valor', () => {
     assert.equal(parsed.messages[0].attachment, null);
 });
 
-await test('Gemini 3.7 omite muestreo deprecado y conserva function calling', async () => {
+await test('Gemini 4 Hydrogen es el default, omite muestreo deprecado y usa timeout 25s', async () => {
     const adapter = new GeminiChatAdapter({ apiKey: 'test-key' });
     let request;
     adapter.client = {
@@ -295,21 +295,47 @@ await test('Gemini 3.7 omite muestreo deprecado y conserva function calling', as
     const response = await adapter.complete(
         [{ role: 'user', content: 'hola' }],
         {
-            model: 'gemini-3.7-flash',
             temperature: 0.7,
             tools: [{ function: { name: 'rng_tool', description: 'Roll dice', parameters: { type: 'object', properties: {} } } }],
             toolChoice: 'auto'
         }
     );
 
-    assert.equal(response.model, 'gemini-3.7-flash');
-    assert.equal(request.model, 'gemini-3.7-flash');
+    assert.equal(response.model, 'gemini-4-hydrogen');
+    assert.equal(request.model, 'gemini-4-hydrogen');
     assert.equal('temperature' in request.config, false);
     assert.equal(request.config.thinkingConfig.thinkingLevel, 'low');
-    assert.equal(request.config.httpOptions.timeout, 15000);
+    assert.equal(request.config.httpOptions.timeout, 25000);
     assert.equal(request.config.toolConfig.functionCallingConfig.mode, 'auto');
     assert.equal(request.config.tools[0].functionDeclarations[0].name, 'rng_tool');
     assert.equal(response.toolCalls[0].function.name, 'rng_tool');
+});
+
+await test('Gemini 3.7 y 3.8 Flash omiten muestreo deprecado con timeout 15s', async () => {
+    const adapter = new GeminiChatAdapter({ apiKey: 'test-key' });
+    const requests = [];
+    adapter.client = {
+        models: {
+            generateContent: async (payload) => {
+                requests.push(payload);
+                return { text: 'ok', usageMetadata: {} };
+            }
+        }
+    };
+
+    for (const model of ['gemini-3.7-flash', 'gemini-3.8-flash']) {
+        await adapter.complete(
+            [{ role: 'user', content: 'hola' }],
+            { model, temperature: 0.7 }
+        );
+    }
+
+    assert.equal(requests.length, 2);
+    for (const req of requests) {
+        assert.equal('temperature' in req.config, false);
+        assert.equal(req.config.thinkingConfig.thinkingLevel, 'low');
+        assert.equal(req.config.httpOptions.timeout, 15000);
+    }
 });
 
 await test('Gemini anterior conserva temperatura configurable', async () => {
@@ -332,7 +358,28 @@ await test('Gemini anterior conserva temperatura configurable', async () => {
     assert.equal(request.config.temperature, 0.4);
 });
 
-await test('Gemini 3.7 acota timeouts y los expone al fallback', async () => {
+await test('Gemini 4 Hydrogen acota 504 DEADLINE_EXCEEDED y timeouts para fallback', async () => {
+    const adapter = new GeminiChatAdapter({ apiKey: 'test-key' });
+    let attempts = 0;
+    adapter.client = {
+        models: {
+            generateContent: async () => {
+                attempts++;
+                const error = new Error('{"error":{"code":504,"message":"Deadline expired","status":"DEADLINE_EXCEEDED"}}');
+                error.status = 504;
+                throw error;
+            }
+        }
+    };
+
+    await assert.rejects(
+        adapter.complete([{ role: 'user', content: 'hola' }], { model: 'gemini-4-hydrogen' }),
+        (error) => error.httpStatus === 504
+    );
+    assert.equal(attempts, 2);
+});
+
+await test('Gemini 3.7 acota timeouts ETIMEDOUT y los expone al fallback', async () => {
     const adapter = new GeminiChatAdapter({ apiKey: 'test-key' });
     let attempts = 0;
     adapter.client = {
@@ -438,6 +485,50 @@ await test('Pipeline completo: ejecuta una tool y luego responde', async () => {
         const secondCall = fake.calls[1].messages;
         assert.ok(secondCall.some(m => m.role === 'tool'), 'el resultado de la tool debe ir en el historial');
         assert.equal(channel.sent.at(-1).content, 'Salió un 4.');
+    } finally {
+        ChatProviderFactory.createProvider = realCreateProvider;
+    }
+});
+
+await test('Pipeline fallback: cae en cascada ante 504 DEADLINE_EXCEEDED y 503', async () => {
+    const modelsTried = [];
+    ChatProviderFactory.createProvider = () => ({
+        complete: async (_messages, options) => {
+            modelsTried.push(options.model);
+            if (modelsTried.length === 1) {
+                const err = new Error('{"error":{"code":504,"message":"Deadline expired","status":"DEADLINE_EXCEEDED"}}');
+                err.status = 504;
+                throw err;
+            }
+            if (modelsTried.length === 2) {
+                const err = new Error('This model is currently experiencing high demand.');
+                err.status = 503;
+                throw err;
+            }
+            return {
+                content: '<MESSAGE><TEXT_CONTENT>Respuesta desde respaldo.</TEXT_CONTENT></MESSAGE>',
+                toolCalls: [],
+                usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+                provider: 'fake',
+                model: options.model,
+            };
+        }
+    });
+
+    try {
+        const channel = createMockChannel({ history: [] });
+        const trigger = createMockMessage({
+            content: '<@lumi-bot-id> prueba fallback',
+            mentionsBot: true,
+            channel,
+        });
+
+        await handleMention(trigger);
+
+        assert.equal(modelsTried.length, 3);
+        assert.equal(modelsTried[1], 'gemini-3.8-flash');
+        assert.equal(modelsTried[2], 'gemini-3.5-flash-lite');
+        assert.equal(channel.sent.at(-1).content, 'Respuesta desde respaldo.');
     } finally {
         ChatProviderFactory.createProvider = realCreateProvider;
     }
