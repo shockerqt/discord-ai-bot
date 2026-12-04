@@ -13,6 +13,8 @@ import { splitMessage } from '../handlers/message/messageSender.js';
 import { ChatProviderFactory } from '../services/ai/ChatProviderFactory.js';
 import { GeminiChatAdapter } from '../services/ai/GeminiChatAdapter.js';
 import { handleMention } from '../handlers/mentionHandler.js';
+import { getSystemMessage } from '../utils/agentManager.js';
+import { debugChannels } from '../commands/debug.js';
 import { validateImageAttachment, normalizeImageMimeType, MAX_IMAGE_SIZE } from '../services/media/mediaProcessor.js';
 
 const BOT_ID = 'lumi-bot-id';
@@ -108,7 +110,7 @@ function createFakeProvider(responses) {
             return {
                 content: next.content ?? '',
                 toolCalls: next.toolCalls ?? null,
-                usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+                usage: next.usage ?? { promptTokens: 10, completionTokens: 5, totalTokens: 15, cachedTokens: 0 },
                 provider: 'fake',
                 model: options.model,
             };
@@ -1053,6 +1055,78 @@ await test('Pipeline AC-2: Rechaza adjunto no soportado o sobredimensionado en e
     } finally {
         ChatProviderFactory.createProvider = realCreateProvider;
     }
+});
+
+// ============================================================================
+// 7. PROMPT CACHING & TELEMETRÍA (LUMI-017)
+// ============================================================================
+
+await test('GeminiChatAdapter extrae cachedTokens de usageMetadata y usa 0 por defecto', async () => {
+    const adapter = new GeminiChatAdapter({ apiKey: 'test-key' });
+    const responses = [
+        { text: 'ok', usageMetadata: { promptTokenCount: 2500, candidatesTokenCount: 40, totalTokenCount: 2540, cachedContentTokenCount: 1800 } },
+        { text: 'ok', usageMetadata: { promptTokenCount: 500, candidatesTokenCount: 20, totalTokenCount: 520 } }
+    ];
+    adapter.client = { models: { generateContent: async () => responses.shift() } };
+
+    const withCache = await adapter.complete([{ role: 'user', content: 'hola' }]);
+    assert.equal(withCache.usage.cachedTokens, 1800);
+    assert.equal(withCache.usage.promptTokens, 2500);
+
+    const withoutCache = await adapter.complete([{ role: 'user', content: 'hola' }]);
+    assert.equal(withoutCache.usage.cachedTokens, 0);
+});
+
+await test('Pipeline agrega cachedTokens en iteraciones de tools y lo muestra en debug full', async () => {
+    const fake = createFakeProvider([
+        {
+            content: '',
+            toolCalls: [{ id: 'c1', function: { name: 'rng_tool', arguments: JSON.stringify({ mode: 'ROLL', dice: '1d6' }) } }],
+            usage: { promptTokens: 2000, completionTokens: 30, totalTokens: 2030, cachedTokens: 1200 }
+        },
+        {
+            content: '<MESSAGE><TEXT_CONTENT>Listo.</TEXT_CONTENT></MESSAGE>',
+            usage: { promptTokens: 2200, completionTokens: 20, totalTokens: 2220, cachedTokens: 1950 }
+        }
+    ]);
+    ChatProviderFactory.createProvider = () => fake;
+    const channel = createMockChannel({ history: [] });
+    debugChannels.set(channel.id, 'full');
+
+    try {
+        const trigger = createMockMessage({ content: '<@lumi-bot-id> tira dado', mentionsBot: true, channel });
+        await handleMention(trigger);
+
+        const debugMsg = channel.sent.find(m => m.content?.includes('**[DEBUG OUTPUT]**'));
+        assert.ok(debugMsg, 'debe enviar debug output en modo full');
+        assert.ok(debugMsg.content.includes('Prompt: 4200 (Cached: 3150, 75%)'), `debug debe mostrar cachedTokens agregados: ${debugMsg.content}`);
+    } finally {
+        debugChannels.delete(channel.id);
+        ChatProviderFactory.createProvider = realCreateProvider;
+    }
+});
+
+await test('getSystemMessage ordena emojis de forma determinista y mantiene secciones estáticas antes de las dinámicas', async () => {
+    const makeEmojiCache = (names) => ({
+        size: names.length,
+        map: (fn) => names.map(name => fn({ name }))
+    });
+    const ctxA = {
+        persona: 'lumi',
+        client: { application: { emojis: { cache: makeEmojiCache(['zeta', 'sappy_wave', 'alpha']) } } },
+        guild: { id: 'g-1', emojis: { cache: makeEmojiCache(['pepe', 'alpha']) } }
+    };
+    const ctxB = {
+        persona: 'lumi',
+        client: { application: { emojis: { cache: makeEmojiCache(['alpha', 'zeta', 'sappy_wave']) } } },
+        guild: { id: 'g-1', emojis: { cache: makeEmojiCache(['alpha', 'pepe']) } }
+    };
+
+    const promptA = await getSystemMessage(ctxA);
+    const promptB = await getSystemMessage(ctxB);
+    assert.equal(promptA, promptB, 'el systemInstruction debe ser idéntico sin importar el orden del cache');
+    assert.ok(promptA.includes('LISTA:\nalpha, pepe, sappy_wave (foca), zeta'), 'emojis deben ir ordenados alfabéticamente y deduplicados');
+    assert.ok(promptA.indexOf('## USO DE HERRAMIENTAS (GIFs)') < promptA.indexOf('## EMOJIS DISPONIBLES'), 'reglas estáticas deben preceder a los emojis del servidor');
 });
 
 // ============================================================================

@@ -39,23 +39,24 @@ export async function getSystemMessage(context = {}) {
     if (isCharacter) {
         instructions += `\n\n---\n\n${LUMI_INSTRUCTIONS}`;
 
+        // Static tool rules precede configurable/per-guild sections to maximize implicit prompt-cache prefix hits
+        instructions += `\n\n## USO DE HERRAMIENTAS (GIFs)\nTienes acceso a una herramienta de búsqueda de GIFs (gif_tool). Si la conversación es divertida o casual, no dudes en usarla para enviar un meme o GIF. No lo hagas todo el tiempo, solo cuando aporte al momento. IMPORTANTE: No inventes URLs de GIFs; DEBES usar gif_tool para obtener el enlace real.`;
+
         const personality = getPersonality();
         if (personality && personality.trim() !== '') {
             instructions += `\n\n---\n\n### REGLAS DE PERSONALIDAD ADICIONALES:\n${personality}`;
         }
 
-        instructions += `\n\n## USO DE HERRAMIENTAS (GIFs)\nTienes acceso a una herramienta de búsqueda de GIFs (gif_tool). Si la conversación es divertida o casual, no dudes en usarla para enviar un meme o GIF. No lo hagas todo el tiempo, solo cuando aporte al momento. IMPORTANTE: No inventes URLs de GIFs; DEBES usar gif_tool para obtener el enlace real.`;
-
         instructions += await buildEmojiSection(context);
     } else {
         instructions += `\n\n---\n\n${ASSISTANT_INSTRUCTIONS}`;
+
+        instructions += `\n\n## USO DE HERRAMIENTAS\nTienes herramientas disponibles (dados, búsqueda de GIFs, estado del bot). Úsalas solo cuando el usuario lo pida explícitamente o cuando sean necesarias para responder. No inventes URLs: si envías un GIF, DEBES obtener el enlace con gif_tool.`;
 
         const personality = getPersonality();
         if (personality && personality.trim() !== '') {
             instructions += `\n\n---\n\n### INSTRUCCIONES ADICIONALES DEL ADMINISTRADOR:\n${personality}`;
         }
-
-        instructions += `\n\n## USO DE HERRAMIENTAS\nTienes herramientas disponibles (dados, búsqueda de GIFs, estado del bot). Úsalas solo cuando el usuario lo pida explícitamente o cuando sean necesarias para responder. No inventes URLs: si envías un GIF, DEBES obtener el enlace con gif_tool.`;
     }
 
     return instructions;
@@ -106,7 +107,9 @@ async function buildEmojiSection(context) {
         emojis.push(...guild.emojis.cache.map(formatEmoji));
     }
 
-    const uniqueEmojis = [...new Set(emojis)].slice(0, 100);
+    const uniqueEmojis = [...new Set(emojis)]
+        .sort((a, b) => a.localeCompare(b, 'en'))
+        .slice(0, 100);
     if (uniqueEmojis.length === 0) return '';
 
     return `\n\n## EMOJIS DISPONIBLES

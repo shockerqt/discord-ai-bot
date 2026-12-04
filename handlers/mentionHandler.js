@@ -59,9 +59,13 @@ async function sendResponseDebug(debugMode, channel, message, rawResponse, metad
     if (debugMode === 'full') {
         let metaInfo = '';
         if (metadata.usage) {
+            const cachedTokens = metadata.usage.cachedTokens || 0;
+            const cacheHitPct = metadata.usage.promptTokens > 0
+                ? Math.round((cachedTokens / metadata.usage.promptTokens) * 100)
+                : 0;
             metaInfo += `\n**Meta Info**\n`;
             metaInfo += `Provider: \`${metadata.provider || 'Unknown'}\` | Model: \`${metadata.model || 'Unknown'}\`\n`;
-            metaInfo += `Tokens: Prompt: ${metadata.usage.promptTokens}, Completion: ${metadata.usage.completionTokens}, Total: ${metadata.usage.totalTokens}`;
+            metaInfo += `Tokens: Prompt: ${metadata.usage.promptTokens} (Cached: ${cachedTokens}, ${cacheHitPct}%), Completion: ${metadata.usage.completionTokens}, Total: ${metadata.usage.totalTokens}`;
         }
         await sendDebugOutput(channel, rawResponse, metaInfo);
     } else if (debugMode === 'thoughts') {
@@ -94,7 +98,7 @@ async function callAgent(history, context = {}) {
     const models = [primaryModel, ...FALLBACK_MODELS.filter(m => m !== primaryModel)];
     let modelIndex = 0;
 
-    const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+    const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0, cachedTokens: 0 };
     let finalContent = '';
     let finalProvider = '';
     let finalModel = '';
@@ -121,6 +125,7 @@ async function callAgent(history, context = {}) {
                 usage.promptTokens += response.usage.promptTokens || 0;
                 usage.completionTokens += response.usage.completionTokens || 0;
                 usage.totalTokens += response.usage.totalTokens || 0;
+                usage.cachedTokens += response.usage.cachedTokens || 0;
             }
             finalProvider = response.provider || finalProvider;
             finalModel = response.model || finalModel;
@@ -172,6 +177,15 @@ async function callAgent(history, context = {}) {
             break;
         }
     }
+
+    const cacheHitPct = usage.promptTokens > 0
+        ? Math.round((usage.cachedTokens / usage.promptTokens) * 100)
+        : 0;
+    console.log(
+        `[Agent] Usage provider=${finalProvider || 'unknown'} model=${finalModel || primaryModel} ` +
+        `prompt=${usage.promptTokens} cached=${usage.cachedTokens} (${cacheHitPct}%) ` +
+        `completion=${usage.completionTokens} total=${usage.totalTokens} iterations=${iterations}`
+    );
 
     return { response: finalContent || '', trace: messages, usage, provider: finalProvider, model: finalModel };
 }
