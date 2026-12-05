@@ -14,8 +14,10 @@ import * as leaveCommand from './commands/leave.js';
 import * as debugCommand from './commands/debug.js';
 import * as historyCommand from './commands/history.js';
 import * as poolCommand from './commands/pool.js';
+import * as puyoCommand from './commands/puyo.js';
 import { createActivities } from './activities/index.js';
 import { createPoolGame } from './activities/pool/server/index.js';
+import { createPuyoGame } from './activities/puyo/server/index.js';
 import {
   getConfig, getPersonality, setPersonality,
   setModel, setProvider, setPersona, setContextLimit,
@@ -33,7 +35,7 @@ app.get('/healthz', (_req, res) => {
 });
 
 // Lumi Arcade Discord Activities (public; must stay before basicAuth)
-const activities = createActivities({ games: [createPoolGame()] });
+const activities = createActivities({ games: [createPoolGame(), createPuyoGame()] });
 app.use('/activities', activities.router);
 
 /**
@@ -131,6 +133,7 @@ const commands = {
   [debugCommand.data.name]: debugCommand,
   [historyCommand.data.name]: historyCommand,
   [poolCommand.data.name]: poolCommand,
+  [puyoCommand.data.name]: puyoCommand,
 };
 
 /**

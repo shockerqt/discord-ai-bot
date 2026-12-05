@@ -7,6 +7,7 @@ import * as leaveCommand from './commands/leave.js';
 import * as debugCommand from './commands/debug.js';
 import * as historyCommand from './commands/history.js';
 import * as poolCommand from './commands/pool.js';
+import * as puyoCommand from './commands/puyo.js';
 
 // Aggregate all commands
 const ALL_COMMANDS = [
@@ -17,6 +18,7 @@ const ALL_COMMANDS = [
   debugCommand.data,
   historyCommand.data,
   poolCommand.data,
+  puyoCommand.data,
 ];
 
 InstallGlobalCommands(process.env.APP_ID, ALL_COMMANDS);

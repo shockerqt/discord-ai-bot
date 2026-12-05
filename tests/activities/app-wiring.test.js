@@ -28,8 +28,12 @@ describe('app.js Activities wiring', () => {
     assert.ok(appSrc.includes('activities.attach(server)'));
   });
 
-  it('registers /pool in both app.js command registry and commands.js', () => {
+  it('registers /pool and /puyo in both app.js command registry and commands.js, and wires both games', () => {
     assert.ok(appSrc.includes('[poolCommand.data.name]: poolCommand'));
+    assert.ok(appSrc.includes('[puyoCommand.data.name]: puyoCommand'));
+    assert.ok(appSrc.includes('createPoolGame()'));
+    assert.ok(appSrc.includes('createPuyoGame()'));
     assert.ok(commandsSrc.includes('poolCommand.data'));
+    assert.ok(commandsSrc.includes('puyoCommand.data'));
   });
 });
