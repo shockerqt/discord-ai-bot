@@ -3,6 +3,7 @@
 import express from 'express';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { GAME_REGISTRY } from './registry.js';
 import { createRoomRegistry } from './shared/server/roomRegistry.js';
@@ -11,6 +12,8 @@ import { sanitizeRoomId } from './shared/server/validation.js';
 
 const ACTIVITIES_DIR = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
+const LAUNCH_WAIT_MS = 2200;
+const LAUNCH_INTENT_TTL_MS = 30000;
 
 function resolveDiscordSdkDir() {
   const entry = require.resolve('@discord/embedded-app-sdk');
@@ -23,6 +26,7 @@ export function createActivities({
   clientId,
   gatewayOptions = {},
   registryOptions = {},
+  launchIntentTtlMs = LAUNCH_INTENT_TTL_MS,
 } = {}) {
   const roomRegistry = createRoomRegistry(registryOptions);
   const gateway = createWsGateway({
@@ -32,6 +36,43 @@ export function createActivities({
   });
 
   const router = express.Router();
+  const gameIds = new Set(registry.map(({ id }) => id));
+  const launchIntents = new Map();
+  const pendingLaunches = new Set();
+
+  function activeRoom(instanceId) {
+    const matches = roomRegistry.findByInstance(instanceId);
+    matches.sort((a, b) => b.players - a.players);
+    return matches[0] ?? null;
+  }
+
+  function clearLaunchIntent(instanceId) {
+    const intent = launchIntents.get(instanceId);
+    if (intent) {
+      clearTimeout(intent.expiry);
+      launchIntents.delete(instanceId);
+    }
+  }
+
+  function trackLaunch(gameId, requestInstanceId) {
+    if (!gameIds.has(gameId)) return;
+    // Register the pending launch before starting the Discord request. The iframe can load
+    // before the callback response gives us its ID, so lookup waits on this bounded snapshot.
+    const launch = Promise.race([
+      Promise.resolve().then(requestInstanceId),
+      delay(LAUNCH_WAIT_MS, null, { ref: false }),
+    ]).then((value) => {
+      const instanceId = sanitizeRoomId(value);
+      if (!pendingLaunches.has(launch) || !instanceId || launchIntents.has(instanceId) || activeRoom(instanceId)) {
+        return;
+      }
+      const expiry = setTimeout(() => clearLaunchIntent(instanceId), launchIntentTtlMs);
+      expiry.unref();
+      launchIntents.set(instanceId, { gameId, expiry });
+    }).finally(() => pendingLaunches.delete(launch));
+    pendingLaunches.add(launch);
+    return launch;
+  }
 
   const staticOptions = {
     index: false,
@@ -73,20 +114,26 @@ export function createActivities({
     });
   });
 
-  // Active game discovery for an instance so participants auto-open the running game.
-  router.get('/api/instances/:instanceId', (req, res) => {
+  // Active rooms take precedence over a Discord shortcut's temporary launch intent.
+  router.get('/api/instances/:instanceId', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const instanceId = sanitizeRoomId(req.params.instanceId);
     if (!instanceId) {
       return res.status(400).json({ error: 'INVALID_INSTANCE_ID' });
     }
-    const matches = roomRegistry.findByInstance(instanceId);
-    matches.sort((a, b) => b.players - a.players);
-    const active = matches[0] ?? null;
+    const resolveLaunch = req.query.launch === '1';
+    let active = activeRoom(instanceId);
+    if (resolveLaunch && !active && !launchIntents.has(instanceId) && pendingLaunches.size) {
+      await Promise.allSettled(pendingLaunches);
+      active = activeRoom(instanceId);
+    }
+    if (active) clearLaunchIntent(instanceId);
+    const requestedGame = resolveLaunch && !active ? launchIntents.get(instanceId)?.gameId : undefined;
     return res.json({
       instanceId,
       activeGame: active ? active.gameId : null,
       players: active ? active.players : 0,
+      requestedGame,
     });
   });
 
@@ -108,10 +155,13 @@ export function createActivities({
     router,
     registry,
     roomRegistry,
+    trackLaunch,
     attach(httpServer) {
       return gateway.attach(httpServer);
     },
     close() {
+      pendingLaunches.clear();
+      for (const instanceId of launchIntents.keys()) clearLaunchIntent(instanceId);
       gateway.close();
       roomRegistry.disposeAll();
     },

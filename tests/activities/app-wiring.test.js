@@ -28,8 +28,8 @@ describe('app.js Activities wiring', () => {
     assert.ok(appSrc.includes('activities.attach(server)'));
   });
 
-  it('registers /pool in both app.js command registry and commands.js', () => {
-    assert.ok(appSrc.includes('[poolCommand.data.name]: poolCommand'));
-    assert.ok(commandsSrc.includes('poolCommand.data'));
+  it('uses generated arcade command definitions and binds launch tracking to the Activities router', () => {
+    assert.ok(appSrc.includes('...createArcadeCommands(activities.trackLaunch, { registry: activities.registry })'));
+    assert.ok(commandsSrc.includes('...arcadeCommandData()'));
   });
 });

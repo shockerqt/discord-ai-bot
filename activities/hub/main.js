@@ -167,9 +167,9 @@ async function boot() {
 
   let activeInstance = null;
   try {
-    const res = await fetch(
-      httpUrl(`../api/instances/${encodeURIComponent(activityCtx.instanceId)}`, import.meta.url),
-    );
+    const instancePath = `../api/instances/${encodeURIComponent(activityCtx.instanceId)}`;
+    const launchQuery = activityCtx.mode === 'discord' ? '?launch=1' : '';
+    const res = await fetch(httpUrl(instancePath + launchQuery, import.meta.url));
     if (res.ok) activeInstance = await res.json();
   } catch {
     // non-fatal
@@ -177,9 +177,10 @@ async function boot() {
 
   renderHub(activityCtx, games, activeInstance);
 
-  // Auto-open if this instance already has an active game, or if URL hash requests one.
+  // Keep the existing room or deep link ahead of a fresh Discord shortcut.
   const hashId = location.hash.replace(/^#/, '');
-  const autoId = activeInstance?.activeGame || hashId;
+  const requestedGame = activityCtx.mode === 'discord' ? activeInstance?.requestedGame : null;
+  const autoId = activeInstance?.activeGame || hashId || requestedGame;
   if (autoId) {
     const match = games.find((g) => g.id === autoId);
     if (match) {

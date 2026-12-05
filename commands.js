@@ -6,7 +6,7 @@ import * as joinCommand from './commands/join.js';
 import * as leaveCommand from './commands/leave.js';
 import * as debugCommand from './commands/debug.js';
 import * as historyCommand from './commands/history.js';
-import * as poolCommand from './commands/pool.js';
+import { arcadeCommandData } from './commands/pool.js';
 
 // Aggregate all commands
 const ALL_COMMANDS = [
@@ -16,7 +16,7 @@ const ALL_COMMANDS = [
   leaveCommand.data,
   debugCommand.data,
   historyCommand.data,
-  poolCommand.data,
+  ...arcadeCommandData(),
 ];
 
 InstallGlobalCommands(process.env.APP_ID, ALL_COMMANDS);
