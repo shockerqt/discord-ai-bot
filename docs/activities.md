@@ -47,8 +47,10 @@ activities/
 2. In **Activities → URL Mappings**, add:
    - Prefix: `/`
    - Target: `lumi-bot.shocker.cl/activities`
-3. Run `npm run register` (runs automatically during deploy) so `/pool` (`InteractionResponseType.LAUNCH_ACTIVITY`, type `12`) is registered globally.
-4. Join a Discord voice channel and launch Lumi Arcade via the App Launcher or `/pool`. When a game is already running in that `instanceId`, `/activities/api/instances/:instanceId` tells the Hub to auto-mount the active game for incoming participants.
+3. Run `npm run register` (runs automatically during deploy) to register one shortcut per game in the manifest. Pool uses `/pool`. Games registered as `puyo` and `mania` will use `/puyo` and `/mania`.
+4. Join a Discord voice channel and use a shortcut to open that game directly. The App Launcher opens the picker for a fresh instance. If a game is already running in that instance, both entry points open the active game so players can join it.
+
+The slash command uses Discord’s `LAUNCH_ACTIVITY` callback with response metadata and keeps the requested game briefly in memory under the returned instance ID. If the callback yields no usable instance ID, an Activity that opens can still use the picker.
 
 ---
 

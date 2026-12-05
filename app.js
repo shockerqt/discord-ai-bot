@@ -13,7 +13,7 @@ import * as joinCommand from './commands/join.js';
 import * as leaveCommand from './commands/leave.js';
 import * as debugCommand from './commands/debug.js';
 import * as historyCommand from './commands/history.js';
-import * as poolCommand from './commands/pool.js';
+import { createArcadeCommands } from './commands/pool.js';
 import { createActivities } from './activities/index.js';
 import { createPoolGame } from './activities/pool/server/index.js';
 import {
@@ -130,7 +130,7 @@ const commands = {
   [leaveCommand.data.name]: leaveCommand,
   [debugCommand.data.name]: debugCommand,
   [historyCommand.data.name]: historyCommand,
-  [poolCommand.data.name]: poolCommand,
+  ...createArcadeCommands(activities.trackLaunch, { registry: activities.registry }),
 };
 
 /**
