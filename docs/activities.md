@@ -107,9 +107,9 @@ activities/
 
 ### Dual Modes & Seamless Switching
 
-- **Endless (Solo):** Immediately playable on load (including solo/offline) on a classic `6×12` visible grid (`rows 0..11`, bottom-up) plus hidden row 13 (`row 12`). Includes progressive level/speed ramp (`Lv 1–20`), live Score, Level, Max Chain, Clears, local Best Score (`localStorage`), Pause/Resume (`P`/`Esc`), and Restart (`R`).
+- **Endless (Solo):** Starts after choosing **Solo** and plays locally, including offline, on a classic `6×12` visible grid (`rows 0..11`, bottom-up) plus hidden row 13 (`row 12`). Includes progressive level/speed ramp (`Lv 1–20`), live Score, Level, Max Chain, Clears, local Best Score (`localStorage`), Pause/Resume (`P`/`Esc`), and Restart (`R`).
 - **Versus (1v1 + Queue):** Seats two players via `activities/shared/server/lobby.js` with FIFO spectator queue, winner-stays rotation, rematch voting + 10 s auto-countdown, and 20 s disconnect grace/forfeit. Both seats share a deterministic match `seed` (with a 3-color opening rule on the first 2 pairs).
-- **Mode Switcher (`[Endless | Versus]`):** Idle solo sessions start playable Endless locally and auto-enter Versus if a 2nd player joins before pieces are locked; active Endless runs (`set_mode: 'endless'`) are never interrupted and instead show a 1-click switch prompt when an opponent is ready. Switching back to Endless mid-Versus forfeits the current round cleanly.
+- **Mode menu:** Choose **Solo** to play Endless without joining a room or **Multiplayer** to enter the Versus lobby. Use **Modes** to return to the menu. Leaving Multiplayer takes you out of the room.
 
 ### Rules Summary (Puyo Puyo Tsu)
 

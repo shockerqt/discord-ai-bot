@@ -1,6 +1,5 @@
 // Puyo Puyo mount/unmount module shared by the Lumi Arcade Hub and standalone /activities/puyo/.
-// Supports immediate solo Endless play, seamless [Endless | Versus] switching, live Versus sync,
-// chain animations, and DPR-aware Canvas2D rendering.
+// Explicit Solo/Multiplayer entry, live Versus sync, and client-side landing and cascade animation.
 import {
   GAME_MODE,
   ROOM_PHASE,
@@ -10,7 +9,6 @@ import {
   LOCK_DELAY_MS,
   MAX_DROP_BONUS,
   createBoard,
-  cloneBoard,
   getPairAt,
   canPlacePair,
   tryMovePair,
@@ -27,6 +25,7 @@ import { createRenderer } from './renderer.js';
 import { createInput } from './input.js';
 import { createHud } from './hud.js';
 import { createPuyoNet } from './net.js';
+import { displayRow, gravityTracks, landingTracks, motionDuration, sampleTracks } from './motion.js';
 
 const PUYO_CSS_ATTR = 'data-lumi-puyo-css';
 const BEST_SCORE_KEY = 'lumi_puyo_best_score_v1';
@@ -92,11 +91,9 @@ export function mount(rootEl, ctx) {
     typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
   const stepDurationMs = reducedMotion ? REDUCED_STEP_ANIM_MS : STEP_ANIM_MS;
 
-  // View mode starts immediately playable in Endless while solo!
-  // Until the player locks a piece or explicitly chooses Endless, server mode stays 'versus'
-  // so 2-tab quick-testing auto-starts Versus cleanly.
-  let viewMode = GAME_MODE.ENDLESS;
-  let endlessActiveRun = false;
+  let viewMode = null;
+  let net = null;
+  let netGeneration = 0;
   let paused = false;
 
   let endless = createEndlessMatch({ seed: randomLocalSeed() });
@@ -119,9 +116,9 @@ export function mount(rootEl, ctx) {
 
   // Visual chain animation & popup state per board ('endless', 'seat0', 'seat1')
   const boardFx = {
-    endless: { anim: null, popups: [] },
-    seat0: { anim: null, popups: [] },
-    seat1: { anim: null, popups: [] },
+    endless: { anim: null, dropTween: null, popups: [] },
+    seat0: { anim: null, dropTween: null, popups: [] },
+    seat1: { anim: null, dropTween: null, popups: [] },
   };
 
   let rafId = null;
@@ -130,14 +127,6 @@ export function mount(rootEl, ctx) {
   function mySeatIndex() {
     if (!roomState?.seats) return -1;
     return roomState.seats.findIndex((s) => s && s.playerId === myPlayerId);
-  }
-
-  function isOpponentReadyInVersus() {
-    if (!roomState?.seats) return false;
-    const seat = mySeatIndex();
-    if (seat === -1) return false;
-    const opp = roomState.seats[1 - seat];
-    return !!opp && opp.connected && opp.playerMode === GAME_MODE.VERSUS;
   }
 
   function spawnPiece(seed, pairIndex, board) {
@@ -169,57 +158,81 @@ export function mount(rootEl, ctx) {
     if (slot.popups.length > 6) slot.popups.shift();
   }
 
-  function startChainAnim(slotKey, startBoard, steps, finalBoard, onDone = () => {}) {
-    const slot = boardFx[slotKey];
-    if (!slot || !steps || steps.length === 0) {
-      onDone();
+  function beginPop(slotKey, anim, now) {
+    const step = anim.steps[anim.stepIdx];
+    if (!step) {
+      boardFx[slotKey].anim = null;
+      anim.onDone();
       return;
     }
-    slot.anim = {
-      board: cloneBoard(startBoard),
-      steps,
-      finalBoard: cloneBoard(finalBoard),
-      stepIdx: 0,
-      startedAt: performance.now(),
-      onDone,
-    };
-    const first = steps[0];
+    anim.phase = 'pop';
+    anim.startedAt = now;
     addPopup(
       slotKey,
-      first.chain > 1 ? `${first.chain} CHAIN!` : 'POP!',
-      `+${first.stepScore}`,
-      first.chain >= 3 ? '#f472b6' : '#fef08a',
+      step.chain > 1 ? `${step.chain} CHAIN!` : 'POP!',
+      `+${step.stepScore}`,
+      step.chain >= 3 ? '#f472b6' : '#fef08a',
     );
   }
 
-  function advanceAnim(slotKey, nowMs) {
+  function startTurnAnim(slotKey, previousBoard, placed, origin, steps, onDone) {
     const slot = boardFx[slotKey];
-    if (!slot || !slot.anim) return;
-    const anim = slot.anim;
-    const elapsed = nowMs - anim.startedAt;
-    if (elapsed >= stepDurationMs) {
-      const step = anim.steps[anim.stepIdx];
-      const cleared = clearPoppedCells(anim.board, {
-        coloredCells: step.coloredCells,
-        nuisanceCells: step.nuisanceCells,
-      });
-      anim.board = applyGravity(cleared).board;
-      anim.stepIdx++;
-      if (anim.stepIdx >= anim.steps.length) {
-        const done = anim.onDone;
-        slot.anim = null;
-        done();
-      } else {
-        anim.startedAt = nowMs;
-        const nextStep = anim.steps[anim.stepIdx];
-        addPopup(
-          slotKey,
-          `${nextStep.chain} CHAIN!`,
-          `+${nextStep.stepScore}`,
-          nextStep.chain >= 4 ? '#38bdf8' : '#f472b6',
-        );
-      }
+    const now = performance.now();
+    const tracks = reducedMotion ? [] : landingTracks(origin, placed.placed);
+    const anim = {
+      board: previousBoard,
+      endBoard: placed.board,
+      phase: 'landing',
+      tracks,
+      steps,
+      stepIdx: 0,
+      startedAt: now,
+      onDone,
+    };
+    slot.anim = anim;
+    slot.dropTween = null;
+    if (tracks.length === 0) {
+      anim.board = anim.endBoard;
+      beginPop(slotKey, anim, now);
     }
+  }
+
+  function advanceAnim(slotKey, now) {
+    const anim = boardFx[slotKey].anim;
+    if (!anim) return;
+    const elapsed = now - anim.startedAt;
+    if (anim.phase === 'pop') {
+      if (elapsed < stepDurationMs) return;
+      const cleared = clearPoppedCells(anim.board, anim.steps[anim.stepIdx]);
+      const settled = applyGravity(cleared).board;
+      anim.stepIdx++;
+      const visual = reducedMotion ? null : gravityTracks(cleared);
+      if (visual?.tracks.length) {
+        anim.phase = 'cascade';
+        anim.board = visual.board;
+        anim.endBoard = settled;
+        anim.tracks = visual.tracks;
+        anim.startedAt = now;
+      } else {
+        anim.board = settled;
+        beginPop(slotKey, anim, now);
+      }
+    } else if (elapsed >= motionDuration(anim.tracks)) {
+      anim.board = anim.endBoard;
+      beginPop(slotKey, anim, now);
+    }
+  }
+
+  function animateStep(slotKey, from, to) {
+    if (reducedMotion) return;
+    const now = performance.now();
+    const slot = boardFx[slotKey];
+    slot.dropTween = { from: displayRow(from, slot.dropTween, now), to, startedAt: now };
+  }
+
+  function positionForDisplay(slotKey, piece, now = performance.now()) {
+    if (!piece) return null;
+    return { ...piece, row: displayRow(piece.row, boardFx[slotKey].dropTween, now) };
   }
 
   function restartEndless() {
@@ -231,36 +244,55 @@ export function mount(rootEl, ctx) {
     endlessSoftDropPts = 0;
     paused = false;
     boardFx.endless.anim = null;
+    boardFx.endless.dropTween = null;
     boardFx.endless.popups = [];
     syncHud();
   }
 
-  function selectMode(targetMode) {
-    if (targetMode === viewMode) {
-      if (targetMode === GAME_MODE.ENDLESS && !endlessActiveRun) {
-        endlessActiveRun = true;
-        net.sendSetMode(GAME_MODE.ENDLESS);
-      }
-      return;
+  function resetVersusPresentation() {
+    remotePieces.fill(null);
+    vsPiece = null;
+    vsSeed = null;
+    vsAwaitingLock = false;
+    for (const slot of [boardFx.seat0, boardFx.seat1]) {
+      slot.anim = null;
+      slot.dropTween = null;
+      slot.popups = [];
     }
+  }
 
+  function disconnectVersus({ forfeit = false } = {}) {
+    const connection = net;
+    net = null;
+    netGeneration++;
+    if (forfeit) connection?.sendSetMode(GAME_MODE.ENDLESS);
+    connection?.close();
+    roomState = null;
+    resetVersusPresentation();
+  }
+
+  function showModes() {
+    if (viewMode === GAME_MODE.VERSUS) disconnectVersus({ forfeit: true });
+    viewMode = null;
     input.clearHeld();
+    hud.showModes();
+  }
+
+  function selectMode(targetMode) {
+    if (targetMode === viewMode) return;
+    if (viewMode === GAME_MODE.VERSUS) disconnectVersus({ forfeit: true });
+    input.clearHeld();
+    viewMode = targetMode;
+    paused = false;
+    hud.showGame();
+    renderer.resize();
     if (targetMode === GAME_MODE.ENDLESS) {
-      viewMode = GAME_MODE.ENDLESS;
-      endlessActiveRun = true;
-      paused = false;
-      if (endless.over || !endlessPiece) {
-        restartEndless();
-      }
-      net.sendSetMode(GAME_MODE.ENDLESS);
-      syncHud();
+      hud.setStatus('solo');
+      if (endless.over || (!endlessPiece && !boardFx.endless.anim)) restartEndless();
     } else {
-      viewMode = GAME_MODE.VERSUS;
-      paused = false;
-      net.sendSetMode(GAME_MODE.VERSUS);
-      syncVersusPiece(true);
-      syncHud();
+      connectVersus();
     }
+    syncHud();
   }
 
   function syncVersusPiece(forceReset = false) {
@@ -281,6 +313,7 @@ export function mount(rootEl, ctx) {
     vsSeed = roomState.game.seed;
 
     if (forceReset || seedChanged || !vsPiece || vsPiece.pairIndex !== expectedIdx) {
+      boardFx[`seat${seat}`].dropTween = null;
       vsPiece = spawnPiece(roomState.game.seed, expectedIdx, roomState.game.boards[seat]);
       vsDropAcc = 0;
       vsLockAcc = 0;
@@ -324,14 +357,11 @@ export function mount(rootEl, ctx) {
 
   function lockActiveEndless(extraDropBonus = 0) {
     if (!endlessPiece || endless.over) return;
-    if (!endlessActiveRun) {
-      endlessActiveRun = true;
-      net.sendSetMode(GAME_MODE.ENDLESS);
-    }
-
     const totalBonus = Math.min(MAX_DROP_BONUS, endlessSoftDropPts + extraDropBonus);
+    const previousBoard = endless.board;
+    const origin = positionForDisplay('endless', endlessPiece);
     const pair = { pivot: endlessPiece.pivot, satellite: endlessPiece.satellite };
-    const preChainBoard = lockPairToBoard(endless.board, pair, endlessPiece.col, endlessPiece.rot);
+    const preChainBoard = lockPairToBoard(previousBoard, pair, endlessPiece.col, endlessPiece.rot);
     const res = applyEndlessLock(endless, {
       col: endlessPiece.col,
       rot: endlessPiece.rot,
@@ -361,8 +391,8 @@ export function mount(rootEl, ctx) {
       syncHud();
     };
 
-    if (res.steps.length > 0 && preChainBoard.ok) {
-      startChainAnim('endless', preChainBoard.board, res.steps, endless.board, spawnNext);
+    if (preChainBoard.ok) {
+      startTurnAnim('endless', previousBoard, preChainBoard, origin, res.steps, spawnNext);
     } else {
       spawnNext();
     }
@@ -448,6 +478,7 @@ export function mount(rootEl, ctx) {
     if (canActEndless()) {
       const down = tryMovePair(endless.board, endlessPiece, 0, -1);
       if (down) {
+        animateStep('endless', endlessPiece.row, down.row);
         endlessPiece = down;
         endlessDropAcc = 0;
         endlessSoftDropPts = Math.min(MAX_DROP_BONUS, endlessSoftDropPts + 1);
@@ -458,6 +489,7 @@ export function mount(rootEl, ctx) {
       const seat = mySeatIndex();
       const down = tryMovePair(roomState.game.boards[seat], vsPiece, 0, -1);
       if (down) {
+        animateStep(`seat${seat}`, vsPiece.row, down.row);
         vsPiece = down;
         vsDropAcc = 0;
         vsSoftDropPts = Math.min(MAX_DROP_BONUS, vsSoftDropPts + 1);
@@ -477,7 +509,6 @@ export function mount(rootEl, ctx) {
     if (canActEndless()) {
       const dropRow = computeDropRow(endless.board, endlessPiece.col, endlessPiece.rot, endlessPiece.row);
       const dist = dropRow >= 0 ? Math.max(0, endlessPiece.row - dropRow) : 0;
-      if (dropRow >= 0) endlessPiece = { ...endlessPiece, row: dropRow };
       lockActiveEndless(Math.min(MAX_DROP_BONUS, dist * 2));
     } else if (canActVersus()) {
       const seat = mySeatIndex();
@@ -488,7 +519,6 @@ export function mount(rootEl, ctx) {
         vsPiece.row,
       );
       const dist = dropRow >= 0 ? Math.max(0, vsPiece.row - dropRow) : 0;
-      if (dropRow >= 0) vsPiece = { ...vsPiece, row: dropRow };
       lockActiveVersus(Math.min(MAX_DROP_BONUS, dist * 2));
     }
   }
@@ -499,6 +529,7 @@ export function mount(rootEl, ctx) {
     initialName: myName,
     onExit: ctx.onExit ?? null,
     onSelectMode: selectMode,
+    onShowModes: showModes,
     onPauseToggle() {
       if (viewMode !== GAME_MODE.ENDLESS || endless.over) return;
       paused = !paused;
@@ -513,7 +544,7 @@ export function mount(rootEl, ctx) {
       myName = setDisplayName(rawName);
       ctx.identity.name = myName;
       hud.setDisplayNameValue(myName);
-      net.sendRename(myName);
+      net?.sendRename(myName);
     },
     onToggleQueue() {
       if (!roomState) return;
@@ -522,7 +553,7 @@ export function mount(rootEl, ctx) {
       else net.sendJoinQueue();
     },
     onRematch() {
-      net.sendRematch();
+      net?.sendRematch();
     },
     onTouchAction(action, down) {
       if (action === 'left') input.pressLeft(down);
@@ -568,31 +599,25 @@ export function mount(rootEl, ctx) {
       paused,
       roomState,
       myPlayerId,
-      opponentReadyInVersus: isOpponentReadyInVersus(),
+
     });
   }
 
-  function applyRoomState(st) {
-    const prevPhase = roomState?.phase;
+  function applyRoomState(st, freshConnection = false) {
+    const previousPhase = roomState?.phase;
+    const previousSeed = roomState?.game?.seed;
+    const previousSeat = mySeatIndex();
     roomState = st;
 
-    const mySeat = mySeatIndex();
-    const myServerMode = mySeat !== -1 ? st.seats[mySeat]?.playerMode : GAME_MODE.VERSUS;
-
-    // If a Versus match starts while the player hasn't locked into an Endless run, switch cleanly into Versus!
-    if (st.phase === ROOM_PHASE.PLAYING && myServerMode === GAME_MODE.VERSUS && !endlessActiveRun) {
-      viewMode = GAME_MODE.VERSUS;
-      paused = false;
-    }
-
-    if (st.phase === ROOM_PHASE.PLAYING && prevPhase !== ROOM_PHASE.PLAYING) {
-      remotePieces[0] = null;
-      remotePieces[1] = null;
-      boardFx.seat0.anim = null;
-      boardFx.seat1.anim = null;
+    const seat = mySeatIndex();
+    const newBoard =
+      freshConnection || previousPhase !== ROOM_PHASE.PLAYING ||
+      previousSeed !== st.game?.seed || previousSeat !== seat;
+    if (st.phase === ROOM_PHASE.PLAYING && newBoard) {
+      resetVersusPresentation();
       syncVersusPiece(true);
     } else if (st.phase === ROOM_PHASE.PLAYING) {
-      syncVersusPiece(false);
+      if (!boardFx[`seat${seat}`]?.anim) syncVersusPiece(false);
     } else {
       vsPiece = null;
       vsAwaitingLock = false;
@@ -601,98 +626,111 @@ export function mount(rootEl, ctx) {
     syncHud();
   }
 
-  const net = createPuyoNet({
-    instanceId: ctx.instanceId,
-    playerId: myPlayerId,
-    getName: () => myName,
-    mode: ctx.mode,
-    onStatus(status) {
-      hud.setStatus(status);
-    },
-    onWelcome(msg) {
-      applyRoomState(msg.state);
-      // If user already started playing Endless before WS connected, sync mode to server
-      if (endlessActiveRun && viewMode === GAME_MODE.ENDLESS) {
-        net.sendSetMode(GAME_MODE.ENDLESS);
-      }
-    },
-    onState(msg) {
-      applyRoomState(msg);
-    },
-    onPieceState(msg) {
-      if (msg.seat === 0 || msg.seat === 1) {
-        const seed = roomState?.game?.seed;
-        if (!seed) return;
+  function connectVersus() {
+    const generation = ++netGeneration;
+    const current = () => generation === netGeneration;
+    net = createPuyoNet({
+      instanceId: ctx.instanceId,
+      playerId: myPlayerId,
+      getName: () => myName,
+      mode: ctx.mode,
+      onStatus(status) {
+        if (current()) hud.setStatus(status);
+      },
+      onWelcome(msg) {
+        if (!current()) return;
+        applyRoomState(msg.state, true);
+        net.sendSetMode(GAME_MODE.VERSUS);
+      },
+      onState(msg) {
+        if (current()) applyRoomState(msg);
+      },
+      onPieceState(msg) {
+        if (!current()) return;
+        if (msg.seat === 0 || msg.seat === 1) {
+          const seed = roomState?.game?.seed;
+          if (!seed || msg.pairIndex !== roomState.game.pairIndices[msg.seat]) return;
+          const before = remotePieces[msg.seat];
+          if (before?.pairIndex === msg.pairIndex && before.col === msg.col && before.rot === msg.rot && before.row > msg.row) {
+            animateStep(`seat${msg.seat}`, before.row, msg.row);
+          }
+          const pair = getPairAt(seed, msg.pairIndex);
+          remotePieces[msg.seat] = {
+            pairIndex: msg.pairIndex,
+            col: msg.col,
+            row: msg.row,
+            rot: msg.rot,
+            pivot: pair.pivot,
+            satellite: pair.satellite,
+          };
+        }
+      },
+      onTurnResolved(msg) {
+        if (!current() || !roomState?.game || msg.pairIndex !== roomState.game.pairIndices[msg.seat]) return;
+        const mySeat = mySeatIndex();
+        const fxKey = `seat${msg.seat}`;
+        const candidate = msg.seat === mySeat ? vsPiece : remotePieces[msg.seat];
+        const prevBoard = roomState.game.boards[msg.seat];
+        const seed = roomState.game.seed;
         const pair = getPairAt(seed, msg.pairIndex);
-        remotePieces[msg.seat] = {
-          pairIndex: msg.pairIndex,
-          col: msg.col,
-          row: msg.row,
-          rot: msg.rot,
-          pivot: pair.pivot,
-          satellite: pair.satellite,
+        const locked = lockPairToBoard(prevBoard, pair, msg.col, msg.rot);
+        const contactRow = computeDropRow(prevBoard, msg.col, msg.rot, SPAWN_ROW);
+        const origin = candidate?.pairIndex === msg.pairIndex && candidate.col === msg.col && candidate.rot === msg.rot
+          ? positionForDisplay(fxKey, candidate)
+          : { col: msg.col, rot: msg.rot, row: Math.max(0, contactRow) };
+
+        roomState.game.boards = msg.boards;
+        roomState.game.pendingNuisance = msg.pendingNuisance;
+        roomState.game.scores = msg.scores;
+        roomState.game.maxChains = msg.maxChains;
+        roomState.game.pairIndices = msg.pairIndices;
+        remotePieces[msg.seat] = null;
+
+        if (msg.nuisanceSent > 0) {
+          addPopup(fxKey, `SENT ${msg.nuisanceSent}!`, 'OJAMA', '#fb7185');
+        } else if (msg.nuisanceOffset > 0) {
+          addPopup(fxKey, `OFFSET ${msg.nuisanceOffset}!`, '', '#2dd4bf');
+        }
+        if (msg.nuisanceDropped > 0) {
+          addPopup(fxKey, `-${msg.nuisanceDropped} OJAMA`, '', '#cbd5e1');
+        }
+
+        const finishTurn = () => {
+          if (msg.seat === mySeat) {
+            vsAwaitingLock = false;
+            syncVersusPiece(true);
+          }
+          syncHud();
         };
-      }
-    },
-    onTurnResolved(msg) {
-      if (!roomState || !roomState.game) return;
-      const prevBoard = roomState.game.boards[msg.seat];
-      const seed = roomState.game.seed;
-      const pair = getPairAt(seed, msg.pairIndex);
-      const locked = lockPairToBoard(prevBoard, pair, msg.col, msg.rot);
 
-      roomState.game.boards = msg.boards;
-      roomState.game.pendingNuisance = msg.pendingNuisance;
-      roomState.game.scores = msg.scores;
-      roomState.game.maxChains = msg.maxChains;
-      roomState.game.pairIndices = msg.pairIndices;
-      remotePieces[msg.seat] = null;
-
-      const fxKey = msg.seat === 0 ? 'seat0' : 'seat1';
-      if (msg.nuisanceSent > 0) {
-        addPopup(fxKey, `SENT ${msg.nuisanceSent}!`, 'OJAMA', '#fb7185');
-      } else if (msg.nuisanceOffset > 0) {
-        addPopup(fxKey, `OFFSET ${msg.nuisanceOffset}!`, '', '#2dd4bf');
-      }
-      if (msg.nuisanceDropped > 0) {
-        addPopup(fxKey, `-${msg.nuisanceDropped} OJAMA`, '', '#cbd5e1');
-      }
-
-      const mySeat = mySeatIndex();
-      const finishTurn = () => {
-        if (msg.seat === mySeat) {
-          vsAwaitingLock = false;
-          syncVersusPiece(true);
+        if (locked.ok) {
+          startTurnAnim(fxKey, prevBoard, locked, origin, msg.steps || [], finishTurn);
+        } else {
+          finishTurn();
         }
         syncHud();
-      };
-
-      if (msg.steps && msg.steps.length > 0 && locked.ok) {
-        startChainAnim(fxKey, locked.board, msg.steps, msg.boards[msg.seat], finishTurn);
-      } else {
-        finishTurn();
-      }
-      syncHud();
-    },
-    onMatchEnd(msg) {
-      if (roomState) {
-        roomState.phase = ROOM_PHASE.FINISHED;
-        roomState.winner = msg.winner;
-        roomState.rematchEndsAt = msg.rematchEndsAt ?? null;
-        vsPiece = null;
-        vsAwaitingLock = false;
-        syncHud();
-      }
-    },
-    onError(msg) {
-      if (msg.code === 'PAIR_INDEX_MISMATCH') {
-        vsAwaitingLock = false;
-        syncVersusPiece(true);
-      } else if (msg.message) {
-        hud.toast(msg.message, 'foul');
-      }
-    },
-  });
+      },
+      onMatchEnd(msg) {
+        if (current() && roomState) {
+          roomState.phase = ROOM_PHASE.FINISHED;
+          roomState.winner = msg.winner;
+          roomState.rematchEndsAt = msg.rematchEndsAt ?? null;
+          vsPiece = null;
+          vsAwaitingLock = false;
+          syncHud();
+        }
+      },
+      onError(msg) {
+        if (!current()) return;
+        if (msg.code === 'PAIR_INDEX_MISMATCH') {
+          vsAwaitingLock = false;
+          syncVersusPiece(true);
+        } else if (msg.message) {
+          hud.toast(msg.message, 'foul');
+        }
+      },
+    });
+  }
 
   function stepGravity(dtMs) {
     if (canActEndless()) {
@@ -702,6 +740,7 @@ export function mount(rootEl, ctx) {
         endlessDropAcc += dtMs;
         if (endlessDropAcc >= endless.dropIntervalMs) {
           endlessDropAcc -= endless.dropIntervalMs;
+          animateStep('endless', endlessPiece.row, below.row);
           endlessPiece = below;
         }
       } else {
@@ -719,6 +758,7 @@ export function mount(rootEl, ctx) {
         vsDropAcc += dtMs;
         if (vsDropAcc >= VERSUS_DROP_MS) {
           vsDropAcc -= VERSUS_DROP_MS;
+          animateStep(`seat${seat}`, vsPiece.row, below.row);
           vsPiece = below;
           net.sendPieceState({
             pairIndex: vsPiece.pairIndex,
@@ -741,17 +781,24 @@ export function mount(rootEl, ctx) {
     let renderBoard = board;
     let popCells = null;
     let popProgress = 0;
-    if (fx?.anim) {
-      renderBoard = fx.anim.board;
-      const step = fx.anim.steps[fx.anim.stepIdx];
-      if (step) {
+    let movingCells = [];
+    const now = performance.now();
+    if (fx.anim) {
+      const { phase, board: animatedBoard, startedAt, steps, stepIdx, tracks } = fx.anim;
+      renderBoard = animatedBoard;
+      const elapsed = Math.max(0, now - startedAt);
+      if (phase === 'pop') {
+        const step = steps[stepIdx];
         popCells = [...step.coloredCells, ...step.nuisanceCells];
-        popProgress = Math.min(1, (performance.now() - fx.anim.startedAt) / stepDurationMs);
+        popProgress = Math.min(1, elapsed / stepDurationMs);
+      } else {
+        movingCells = sampleTracks(tracks, elapsed);
       }
     }
     return {
       board: renderBoard,
-      activePiece: fx?.anim ? null : activePiece,
+      activePiece: fx.anim ? null : positionForDisplay(slotKey, activePiece, now),
+      movingCells,
       showGhost: showGhost && !fx?.anim,
       pendingNuisance,
       popCells,
@@ -769,9 +816,15 @@ export function mount(rootEl, ctx) {
     const dtMs = lastFrameMs ? Math.min(60, Math.max(0, nowMs - lastFrameMs)) : 16;
     lastFrameMs = nowMs;
 
-    advanceAnim('endless', nowMs);
-    advanceAnim('seat0', nowMs);
-    advanceAnim('seat1', nowMs);
+    if (viewMode === null) {
+      rafId = requestAnimationFrame(loop);
+      return;
+    }
+    if (viewMode === GAME_MODE.ENDLESS) advanceAnim('endless', nowMs);
+    else {
+      advanceAnim('seat0', nowMs);
+      advanceAnim('seat1', nowMs);
+    }
 
     input.tick(dtMs);
     stepGravity(dtMs);
@@ -854,9 +907,7 @@ export function mount(rootEl, ctx) {
     rafId = requestAnimationFrame(loop);
   }
 
-  // Spawn initial Endless piece immediately on mount so solo play is instant!
-  endlessPiece = spawnPiece(endless.seed, endless.pairIndex, endless.board);
-  syncHud();
+  hud.showModes(false);
   rafId = requestAnimationFrame(loop);
 
   const handle = {
@@ -867,7 +918,7 @@ export function mount(rootEl, ctx) {
       }
       ro.disconnect();
       input.destroy();
-      net.close();
+      disconnectVersus();
       rootEl.textContent = '';
     },
   };
