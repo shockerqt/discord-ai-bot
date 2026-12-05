@@ -4,6 +4,7 @@ import http from 'node:http';
 import express from 'express';
 import { createActivities } from '../../activities/index.js';
 import { createPoolGame } from '../../activities/pool/server/index.js';
+import { createPuyoGame } from '../../activities/puyo/server/index.js';
 import { detectMode } from '../../activities/shared/client/discordBridge.js';
 
 describe('discordBridge.detectMode', () => {
@@ -43,7 +44,7 @@ describe('activities HTTP routes & static allow-list', () => {
   before(async () => {
     const app = express();
     activities = createActivities({
-      games: [createPoolGame()],
+      games: [createPoolGame(), createPuyoGame()],
       clientId: '123456789012345678',
     });
 
@@ -82,6 +83,13 @@ describe('activities HTTP routes & static allow-list', () => {
     assert.match(poolHtml, /8-Ball Pool/);
     assert.match(poolHtml, /\.\/client\/main\.js/);
 
+    const puyoRes = await fetch(`${baseUrl}/activities/puyo/`);
+    assert.equal(puyoRes.status, 200);
+    assert.match(puyoRes.headers.get('content-type'), /text\/html/);
+    const puyoHtml = await puyoRes.text();
+    assert.match(puyoHtml, /Puyo Puyo/);
+    assert.match(puyoHtml, /\.\/client\/main\.js/);
+
     // Dashboard root is still protected by basicAuth
     const dashRes = await fetch(`${baseUrl}/`);
     assert.equal(dashRes.status, 401);
@@ -95,6 +103,10 @@ describe('activities HTTP routes & static allow-list', () => {
     const r2 = await fetch(`${baseUrl}/activities/pool?room=dev`, { redirect: 'manual' });
     assert.equal(r2.status, 302);
     assert.equal(r2.headers.get('location'), '/activities/pool/?room=dev');
+
+    const r3 = await fetch(`${baseUrl}/activities/puyo?room=dev&m=1`, { redirect: 'manual' });
+    assert.equal(r3.status, 302);
+    assert.equal(r3.headers.get('location'), '/activities/puyo/?room=dev&m=1');
   });
 
   it('serves public /api/config and /api/instances/:id', async () => {
@@ -102,8 +114,11 @@ describe('activities HTTP routes & static allow-list', () => {
     assert.equal(cfgRes.status, 200);
     const cfg = await cfgRes.json();
     assert.equal(cfg.clientId, '123456789012345678');
-    assert.equal(cfg.games.length, 1);
-    assert.equal(cfg.games[0].id, 'pool');
+    assert.equal(cfg.games.length, 2);
+    assert.deepEqual(
+      cfg.games.map((g) => g.id),
+      ['pool', 'puyo'],
+    );
 
     const instRes = await fetch(`${baseUrl}/activities/api/instances/dev-room`);
     assert.equal(instRes.status, 200);
@@ -120,6 +135,8 @@ describe('activities HTTP routes & static allow-list', () => {
       '/activities/shared/client/discordBridge.js',
       '/activities/pool/client/game.js',
       '/activities/pool/engine/physics.js',
+      '/activities/puyo/client/game.js',
+      '/activities/puyo/engine/board.js',
       '/activities/vendor/discord-sdk/index.mjs',
       '/activities/vendor/discord-sdk/Discord.mjs',
     ];
@@ -139,6 +156,8 @@ describe('activities HTTP routes & static allow-list', () => {
       '/activities/shared/server/lobby.js',
       '/activities/pool/server/poolRoom.js',
       '/activities/pool/server/index.js',
+      '/activities/puyo/server/puyoRoom.js',
+      '/activities/puyo/server/index.js',
     ];
     for (const u of forbidden) {
       const res = await fetch(`${baseUrl}${u}`);

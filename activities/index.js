@@ -63,6 +63,16 @@ export function createActivities({
     return res.sendFile(path.join(ACTIVITIES_DIR, 'pool', 'index.html'));
   });
 
+  // Standalone Puyo root: redirect slashless direct URL (/activities/puyo -> /activities/puyo/) preserving query.
+  router.get('/puyo', (req, res) => {
+    const [origPath, qs] = (req.originalUrl || '/puyo').split('?');
+    if (!origPath.endsWith('/')) {
+      return res.redirect(302, `${origPath}/${qs ? `?${qs}` : ''}`);
+    }
+    res.setHeader('Cache-Control', 'no-cache');
+    return res.sendFile(path.join(ACTIVITIES_DIR, 'puyo', 'index.html'));
+  });
+
   // Public non-secret config for the browser client.
   router.get('/api/config', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -95,6 +105,8 @@ export function createActivities({
   router.use('/shared/client', express.static(path.join(ACTIVITIES_DIR, 'shared', 'client'), staticOptions));
   router.use('/pool/client', express.static(path.join(ACTIVITIES_DIR, 'pool', 'client'), staticOptions));
   router.use('/pool/engine', express.static(path.join(ACTIVITIES_DIR, 'pool', 'engine'), staticOptions));
+  router.use('/puyo/client', express.static(path.join(ACTIVITIES_DIR, 'puyo', 'client'), staticOptions));
+  router.use('/puyo/engine', express.static(path.join(ACTIVITIES_DIR, 'puyo', 'engine'), staticOptions));
 
   const sdkDir = resolveDiscordSdkDir();
   router.use('/vendor/discord-sdk', express.static(sdkDir, staticOptions));

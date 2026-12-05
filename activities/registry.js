@@ -12,4 +12,13 @@ export const GAME_REGISTRY = Object.freeze([
     entry: 'pool/client/game.js',
     standalonePath: 'pool/',
   }),
+  Object.freeze({
+    id: 'puyo',
+    title: 'Puyo Puyo',
+    tagline: 'Chain 4+ colors solo in Endless or battle 1v1 with nuisance puyos.',
+    players: '1–2 players + queue',
+    accent: '#f472b6',
+    entry: 'puyo/client/game.js',
+    standalonePath: 'puyo/',
+  }),
 ]);

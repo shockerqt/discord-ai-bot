@@ -32,14 +32,16 @@ discord-ai-bot/
 │   ├── history.js                # /history — export the channel's recent messages
 │   ├── join.js                   # /join — join voice channel
 │   ├── leave.js                  # /leave — leave voice channel
-│   └── pool.js                   # /pool — launches Lumi Arcade 8-Ball Pool Activity
+│   ├── pool.js                   # /pool — launches Lumi Arcade 8-Ball Pool Activity
+│   └── puyo.js                   # /puyo — launches Lumi Arcade Puyo Puyo Activity
 │
 ├── activities/                   # Lumi Arcade Discord Activities (/activities)
 │   ├── index.js                  # Express router + WS upgrade gateway (before basicAuth)
 │   ├── registry.js               # Hub game manifest registry
 │   ├── hub/                      # Lumi Arcade Hub SPA
 │   ├── shared/                   # Shared client bridge/WS/theme & server lobby/gateway
-│   └── pool/                     # 2D multiplayer 8-Ball Pool (pure engine, server room, Canvas2D client)
+│   ├── pool/                     # 2D multiplayer 8-Ball Pool (pure engine, server room, Canvas2D client)
+│   └── puyo/                     # Puyo Puyo Endless + 1v1 Versus (pure engine, server room, Canvas2D client)
 │
 ├── handlers/
 │   ├── mentionHandler.js         # THE pipeline: context → agent (tools) → send
@@ -259,6 +261,7 @@ used and the file is created. Editable from `/configure` or the dashboard.
 | `/join` | Join the voice channel of the command author |
 | `/leave` | Disconnect from voice channel |
 | `/pool` | Launch Lumi Arcade 8-Ball Pool Activity in the voice channel (see `docs/activities.md`) |
+| `/puyo` | Launch Lumi Arcade Puyo Puyo Activity in the voice channel (see `docs/activities.md`) |
 
 There is no `/reset` or `/memory`: with no stored history there is nothing to clear.
 
