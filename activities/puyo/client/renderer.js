@@ -95,7 +95,13 @@ export function createRenderer(canvas) {
     return well.y + (VISIBLE_ROWS - 1 - row) * cell;
   }
 
-  function drawPuyoCell(cx, cy, radius, colorVal, { alpha = 1, scale = 1, flash = 0, isPivot = false } = {}) {
+  function drawPuyoCell(cx, cy, radius, colorVal, {
+    alpha = 1,
+    scale = 1,
+    flash = 0,
+    isPivot = false,
+    squash = 0,
+  } = {}) {
     const pal = PUYO_PALETTE[colorVal];
     if (!pal) return;
     const r = radius * scale;
@@ -103,6 +109,11 @@ export function createRenderer(canvas) {
 
     ctx.save();
     ctx.globalAlpha = alpha;
+    if (squash > 0) {
+      ctx.translate(cx, cy + r);
+      ctx.scale(1 + squash * 0.65, 1 - squash);
+      ctx.translate(-cx, -cy - r);
+    }
 
     // Soft drop shadow
     ctx.beginPath();
@@ -358,6 +369,7 @@ export function createRenderer(canvas) {
     const {
       board,
       activePiece = null,
+      movingCells = [],
       showGhost = false,
       pendingNuisance = 0,
       showNuisanceTray = false,
@@ -531,6 +543,17 @@ export function createRenderer(canvas) {
       drawPuyoCell(sx, sy, puyoR, activePiece.satellite);
     }
 
+    function drawMovingCell(cellPose, alpha = 1) {
+      drawPuyoCell(
+        well.x + (cellPose.col + 0.5) * cell,
+        rowToY(well, cellPose.row, cell) + cell * 0.5,
+        puyoR,
+        cellPose.color,
+        { squash: cellPose.squash, alpha },
+      );
+    }
+    for (const cellPose of movingCells) drawMovingCell(cellPose);
+
     // Pop ring FX
     if (popCells && popCells.length > 0 && !reducedMotion) {
       ctx.save();
@@ -593,6 +616,9 @@ export function createRenderer(canvas) {
           { alpha: 0.75 },
         );
       }
+    }
+    for (const cellPose of movingCells) {
+      if (cellPose.row > VISIBLE_ROWS - 1) drawMovingCell(cellPose, 0.75);
     }
     ctx.restore();
 

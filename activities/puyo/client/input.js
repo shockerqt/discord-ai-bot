@@ -73,7 +73,7 @@ export function createInput({
   }
 
   function onKeyDown(ev) {
-    if (isTypingTarget(ev.target)) return;
+    if (isTypingTarget(ev.target) || ev.target?.closest?.('button, a, select, [contenteditable="true"]')) return;
     if (ev.metaKey || ev.altKey) return;
 
     const code = ev.code;

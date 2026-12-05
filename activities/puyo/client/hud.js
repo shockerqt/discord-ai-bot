@@ -56,6 +56,7 @@ export function createHud({
   initialName = 'Player',
   onExit = null,
   onSelectMode = () => {},
+  onShowModes = () => {},
   onPauseToggle = () => {},
   onRestartEndless = () => {},
   onRename = () => {},
@@ -64,6 +65,36 @@ export function createHud({
   onTouchAction = () => {},
 } = {}) {
   const app = el('div', 'puyo-app');
+  const menu = el('section', 'puyo-mode-menu');
+  menu.setAttribute('aria-labelledby', 'puyo-mode-title');
+  const menuInner = el('div', 'puyo-mode-menu__inner');
+  if (typeof onExit === 'function') {
+    const exit = el('button', 'puyo-mode-menu__exit', 'Lumi Arcade');
+    exit.type = 'button';
+    exit.addEventListener('click', onExit);
+    menuInner.append(exit);
+  }
+
+  const menuTitle = el('h1', 'puyo-mode-menu__title', 'Puyo');
+  menuTitle.id = 'puyo-mode-title';
+  const menuChoices = el('div', 'puyo-mode-menu__choices');
+  function addChoice(gameMode, title, description, colors) {
+    const button = el('button', 'puyo-mode-choice');
+    button.type = 'button';
+    const icons = el('span', 'puyo-mode-choice__icons');
+    icons.setAttribute('aria-hidden', 'true');
+    for (const color of colors) icons.append(el('span', `puyo-mode-choice__icon puyo-mode-choice__icon--${color}`));
+    const copy = el('span', 'puyo-mode-choice__copy');
+    copy.append(el('strong', '', title), el('span', '', description));
+    button.append(icons, copy);
+    button.addEventListener('click', () => onSelectMode(gameMode));
+    menuChoices.append(button);
+    return button;
+  }
+  const soloChoice = addChoice(GAME_MODE.ENDLESS, 'Solo', 'Endless · beat your high score', ['green']);
+  addChoice(GAME_MODE.VERSUS, 'Multiplayer', 'Versus · play a 1v1 match', ['blue', 'red']);
+  menuInner.append(menuTitle, el('p', 'puyo-mode-menu__intro', 'Choose how to play.'), menuChoices);
+  menu.append(menuInner);
 
   // Top bar
   const topbar = el('header', 'puyo-topbar');
@@ -76,20 +107,10 @@ export function createHud({
     leftCluster.append(backBtn);
   }
 
-  // [Endless | Versus] segmented switcher
-  const modeSwitch = el('div', 'puyo-mode-switch');
-  modeSwitch.setAttribute('role', 'tablist');
-  modeSwitch.setAttribute('aria-label', 'Game mode');
-  const endlessTab = el('button', 'puyo-mode-tab puyo-mode-tab--active', 'Endless');
-  endlessTab.type = 'button';
-  endlessTab.setAttribute('role', 'tab');
-  endlessTab.addEventListener('click', () => onSelectMode(GAME_MODE.ENDLESS));
-  const versusTab = el('button', 'puyo-mode-tab', 'Versus');
-  versusTab.type = 'button';
-  versusTab.setAttribute('role', 'tab');
-  versusTab.addEventListener('click', () => onSelectMode(GAME_MODE.VERSUS));
-  modeSwitch.append(endlessTab, versusTab);
-  leftCluster.append(modeSwitch);
+  const modesButton = el('button', 'la-btn la-btn--ghost puyo-back-btn', 'Modes');
+  modesButton.type = 'button';
+  modesButton.addEventListener('click', onShowModes);
+  leftCluster.append(modesButton);
 
   // Center area: Endless stats bar OR Versus seat cards
   const centerWrap = el('div', 'puyo-topbar__center');
@@ -138,18 +159,11 @@ export function createHud({
 
   topbar.append(leftCluster, centerWrap, rightCluster);
 
-  // Non-intrusive invite bar when playing Endless while an opponent is ready in Versus
-  const inviteBar = el('div', 'puyo-invite-bar');
-  inviteBar.hidden = true;
-  const inviteText = el('span', 'puyo-invite-bar__text', 'Opponent ready for Versus!');
-  const inviteBtn = el('button', 'la-btn la-btn--primary puyo-invite-bar__btn', 'Switch to Versus');
-  inviteBtn.type = 'button';
-  inviteBtn.addEventListener('click', () => onSelectMode(GAME_MODE.VERSUS));
-  inviteBar.append(inviteText, inviteBtn);
-
   // Main Canvas stage
   const stage = el('div', 'puyo-stage');
   const canvas = el('canvas', 'puyo-canvas');
+  canvas.tabIndex = -1;
+  canvas.setAttribute('aria-label', 'Puyo board');
   stage.append(canvas);
 
   // Toast stack
@@ -246,9 +260,10 @@ export function createHud({
   controls.append(queueChip, queueBtn, nameInput);
   bottombar.append(prompt, controls);
 
-  app.append(topbar, inviteBar, stage, touchPad, bottombar);
+  app.append(topbar, stage, touchPad, bottombar);
   rootEl.textContent = '';
-  rootEl.append(app);
+  rootEl.append(menu, app);
+  app.hidden = true;
 
   function toast(message, kind = 'info') {
     const item = el('div', `la-toast la-toast--${kind}`, message);
@@ -260,7 +275,9 @@ export function createHud({
 
   function setStatus(status) {
     connPill.className = 'la-pill';
-    if (status === 'connected') {
+    if (status === 'solo') {
+      connLabel.textContent = 'Solo';
+    } else if (status === 'connected') {
       connPill.classList.add(mode === 'discord' ? 'la-pill--discord' : 'la-pill--local');
       connLabel.textContent = mode === 'discord' ? 'Discord' : 'Local';
     } else if (status === 'reconnecting' || status === 'connecting') {
@@ -320,25 +337,12 @@ export function createHud({
     paused,
     roomState,
     myPlayerId,
-    opponentReadyInVersus,
   }) {
+    if (viewMode === null) return;
     const isEndless = viewMode === GAME_MODE.ENDLESS;
-    endlessTab.classList.toggle('puyo-mode-tab--active', isEndless);
-    endlessTab.setAttribute('aria-selected', String(isEndless));
-    versusTab.classList.toggle('puyo-mode-tab--active', !isEndless);
-    versusTab.setAttribute('aria-selected', String(!isEndless));
 
     endlessBar.hidden = !isEndless;
     versusBar.hidden = isEndless;
-
-    // Invite badge when playing Endless and an opponent is ready in Versus
-    inviteBar.hidden = !(isEndless && opponentReadyInVersus);
-    if (!inviteBar.hidden && roomState) {
-      const opp = roomState.seats.find((s) => s && s.playerId !== myPlayerId);
-      inviteText.textContent = opp
-        ? `${opp.name} is ready for 1v1 Versus!`
-        : 'Opponent ready for 1v1 Versus!';
-    }
 
     if (isEndless) {
       statScore.value.textContent = endless.score.toLocaleString();
@@ -350,7 +354,7 @@ export function createHud({
 
       prompt.textContent =
         '←/→ Move · Z/X Rotate · ↓ Soft Drop · Space Hard Drop · P Pause · R Restart';
-      queueChip.textContent = opponentReadyInVersus ? 'Versus Opponent Ready' : 'Endless Solo';
+      queueChip.textContent = 'Endless Solo';
       queueBtn.hidden = true;
 
       if (endless.over) {
@@ -359,9 +363,6 @@ export function createHud({
           title: 'Topped Out!',
           sub: `Score: ${endless.score.toLocaleString()} · Best: ${Math.max(bestScore, endless.score).toLocaleString()} · Max Chain: ${endless.maxChain}x`,
           primary: { label: 'Play Again (R)', onClick: onRestartEndless },
-          secondary: opponentReadyInVersus
-            ? { label: 'Switch to Versus', onClick: () => onSelectMode(GAME_MODE.VERSUS) }
-            : null,
         });
       } else if (paused) {
         setBanner({
@@ -481,5 +482,15 @@ export function createHud({
     setStatus,
     toast,
     setDisplayNameValue,
+    showModes(focus = true) {
+      menu.hidden = false;
+      app.hidden = true;
+      if (focus) soloChoice.focus();
+    },
+    showGame() {
+      menu.hidden = true;
+      app.hidden = false;
+      canvas.focus();
+    },
   };
 }
