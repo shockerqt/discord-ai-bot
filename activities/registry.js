@@ -6,8 +6,8 @@ export const GAME_REGISTRY = Object.freeze([
   Object.freeze({
     id: 'pool',
     title: '8-Ball Pool',
-    tagline: '2D multiplayer billiards with live cue aim, deterministic physics & winner-stays queue',
-    players: '2 + queue',
+    tagline: 'Clear your group, then sink the 8-ball. Winner stays on.',
+    players: '2 players + queue',
     accent: '#2dd4bf',
     entry: 'pool/client/game.js',
     standalonePath: 'pool/',

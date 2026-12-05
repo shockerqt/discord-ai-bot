@@ -1,4 +1,4 @@
-// Lumi Arcade Hub SPA: boots discordBridge once, renders game cards from api/config,
+// Lumi Arcade Hub SPA: boots discordBridge once, renders the game catalog from api/config,
 // auto-opens an active game for this Discord instance, and mounts games in place.
 import { initDiscordBridge } from '../shared/client/discordBridge.js';
 import { setDisplayName } from '../shared/client/identity.js';
@@ -35,7 +35,7 @@ function showHub() {
   }
 }
 
-async function launchGame(game) {
+async function launchGame(game, trigger) {
   if (!game) return;
   if (activeUnmount) {
     try {
@@ -50,6 +50,11 @@ async function launchGame(game) {
   gameStage.hidden = false;
   gameStage.textContent = '';
 
+  const returnToHub = () => {
+    showHub();
+    trigger?.focus();
+  };
+
   const entryUrl = httpUrl(`../${game.entry}`, import.meta.url);
   try {
     const mod = await import(entryUrl);
@@ -59,38 +64,47 @@ async function launchGame(game) {
     location.hash = `#${game.id}`;
     const handle = await mod.mount(gameStage, {
       ...activityCtx,
-      onExit: showHub,
+      onExit: returnToHub,
     });
     activeUnmount = typeof handle === 'function' ? handle : handle?.unmount ?? null;
   } catch (err) {
     console.error('[hub] failed to launch game:', err);
-    showHub();
+    returnToHub();
   }
+}
+
+function gameCover(game) {
+  const cover = el('span', 'hub-cover');
+  cover.setAttribute('aria-hidden', 'true');
+
+  if (game.id === 'pool') {
+    cover.classList.add('hub-cover--pool');
+    cover.append(
+      el('span', 'hub-pool__cue'),
+      el('span', 'hub-pool__ball'),
+      el('span', 'hub-pool__eight', '8'),
+    );
+  } else {
+    if (game.accent) cover.style.setProperty('--cover-accent', game.accent);
+    cover.append(el('span', 'hub-cover__letter', Array.from(game.title)[0]));
+  }
+
+  return cover;
 }
 
 function renderHub(ctx, gameList, activeInstance) {
   hubRoot.textContent = '';
 
   const header = el('header', 'hub-header');
-  const brand = el('div', 'hub-brand');
-  brand.append(el('div', 'hub-logo', 'LA'));
-  const titleWrap = el('div');
-  titleWrap.append(el('h1', 'hub-title', 'Lumi Arcade'));
-  titleWrap.append(el('p', 'hub-subtitle', 'Pick a game to play together in voice or local tabs'));
-  brand.append(titleWrap);
-
-  const meta = el('div', 'hub-meta');
-  const pill = el('span', `la-pill la-pill--${ctx.mode === 'discord' ? 'discord' : 'local'}`);
-  pill.append(el('span', 'la-pill__dot'));
-  pill.append(el('span', '', ctx.mode === 'discord' ? 'Discord Activity' : `Local · ${ctx.instanceId}`));
+  const brand = el('div', 'hub-brand', 'Lumi ');
+  brand.append(el('span', '', 'Arcade'));
 
   const nameBox = el('label', 'hub-name-box');
-  nameBox.append(el('span', 'hub-name-label', 'Name'));
+  nameBox.append(el('span', '', 'Display name'));
   const nameInput = el('input', 'hub-name-input');
   nameInput.type = 'text';
   nameInput.maxLength = 20;
   nameInput.value = ctx.identity.name;
-  nameInput.setAttribute('aria-label', 'Display name');
   nameInput.addEventListener('change', () => {
     const clean = setDisplayName(nameInput.value);
     nameInput.value = clean;
@@ -98,51 +112,45 @@ function renderHub(ctx, gameList, activeInstance) {
   });
   nameBox.append(nameInput);
 
-  meta.append(pill, nameBox);
-  header.append(brand, meta);
+  header.append(brand, nameBox);
 
   const main = el('main', 'hub-main');
-  const grid = el('div', 'hub-grid');
+  main.append(el('h1', 'hub-title', 'Choose a game'));
 
-  for (const game of gameList) {
+  if (ctx.mode === 'local') {
+    const roomLabel = ctx.fallbackReason ? 'Discord unavailable · Local room' : 'Local room';
+    main.append(el('p', 'hub-room', `${roomLabel} · ${ctx.instanceId}`));
+  }
+
+  const grid = el('div', 'hub-grid');
+  for (const [index, game] of gameList.entries()) {
     const card = el('button', 'hub-card');
     card.type = 'button';
-    if (game.accent) card.style.setProperty('--card-accent', game.accent);
+    card.setAttribute('aria-label', `Play ${game.title}`);
 
-    const top = el('div', 'hub-card__top');
-    const icon = el('div', 'hub-card__icon', game.id === 'pool' ? '8' : game.title.slice(0, 2));
-    const badge = el('span', 'hub-card__badge', game.players || 'Multiplayer');
-    top.append(icon, badge);
+    const tagline = el('span', 'hub-card__tagline', game.tagline || '');
+    tagline.id = `hub-game-tagline-${index}`;
 
-    const title = el('h2', 'hub-card__title', game.title);
-    const tagline = el('p', 'hub-card__tagline', game.tagline || '');
+    const status = activeInstance?.activeGame === game.id && activeInstance.players > 0
+      ? `${activeInstance.players} in room`
+      : game.players;
+    const players = el('span', 'hub-card__players', status || '');
+    players.id = `hub-game-players-${index}`;
+    card.setAttribute('aria-describedby', `${tagline.id} ${players.id}`);
 
-    const footer = el('div', 'hub-card__footer');
-    const liveCount =
-      activeInstance && activeInstance.activeGame === game.id && activeInstance.players > 0
-        ? `${activeInstance.players} online in room`
-        : 'Ready to play';
-    footer.append(el('span', '', liveCount));
-    footer.append(el('span', 'hub-card__cta', 'Play →'));
+    const footer = el('span', 'hub-card__footer');
+    footer.append(players, el('span', 'hub-card__play', 'Play →'));
 
-    card.append(top, title, tagline, footer);
-    card.addEventListener('click', () => launchGame(game));
+    const body = el('span', 'hub-card__body');
+    body.append(el('span', 'hub-card__title', game.title), tagline, footer);
+
+    card.append(gameCover(game), body);
+    card.addEventListener('click', () => launchGame(game, card));
     grid.append(card);
   }
 
-  main.append(grid);
-
-  const note = el(
-    'p',
-    'hub-status-note',
-    ctx.fallbackReason
-      ? `Running in local fallback mode (${ctx.fallbackReason}).`
-      : ctx.mode === 'local'
-        ? 'Local dev tip: open this URL in a second browser tab to test 2-player multiplayer.'
-        : 'Connected to Discord Embedded App SDK.',
-  );
-
-  hubRoot.append(header, main, note);
+  main.append(gameList.length ? grid : el('p', 'hub-empty', 'No games available right now.'));
+  hubRoot.append(header, main);
 }
 
 async function boot() {
