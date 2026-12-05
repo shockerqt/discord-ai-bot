@@ -29,13 +29,42 @@ export async function DiscordRequest(endpoint, options) {
   return res;
 }
 
+const PRIMARY_ENTRY_POINT_TYPE = 4;
+
+/**
+ * Preserves any existing Discord PRIMARY_ENTRY_POINT (type 4) command during bulk overwrite
+ * so enabling Activities in the Developer Portal does not cause error 50240.
+ */
+export function mergeEntryPointCommand(desired = [], existing = []) {
+  const result = Array.isArray(desired) ? desired.slice() : [];
+  if (!Array.isArray(existing)) return result;
+  if (result.some((cmd) => cmd && cmd.type === PRIMARY_ENTRY_POINT_TYPE)) {
+    return result;
+  }
+  for (const cmd of existing) {
+    if (cmd && cmd.type === PRIMARY_ENTRY_POINT_TYPE) {
+      result.push(cmd);
+    }
+  }
+  return result;
+}
+
 export async function InstallGlobalCommands(appId, commands) {
   // API endpoint to overwrite global commands
   const endpoint = `applications/${appId}/commands`;
 
+  let payload = commands;
+  try {
+    const existingRes = await DiscordRequest(endpoint, { method: 'GET' });
+    const existing = await existingRes.json();
+    payload = mergeEntryPointCommand(commands, existing);
+  } catch (err) {
+    console.warn('[InstallGlobalCommands] Could not fetch existing commands, using desired list:', err?.message || err);
+  }
+
   try {
     // This is calling the bulk overwrite endpoint: https://discord.com/developers/docs/interactions/application-commands#bulk-overwrite-global-application-commands
-    await DiscordRequest(endpoint, { method: 'PUT', body: commands });
+    await DiscordRequest(endpoint, { method: 'PUT', body: payload });
   } catch (err) {
     console.error(err);
   }

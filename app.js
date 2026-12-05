@@ -13,6 +13,9 @@ import * as joinCommand from './commands/join.js';
 import * as leaveCommand from './commands/leave.js';
 import * as debugCommand from './commands/debug.js';
 import * as historyCommand from './commands/history.js';
+import * as poolCommand from './commands/pool.js';
+import { createActivities } from './activities/index.js';
+import { createPoolGame } from './activities/pool/server/index.js';
 import {
   getConfig, getPersonality, setPersonality,
   setModel, setProvider, setPersona, setContextLimit,
@@ -28,6 +31,10 @@ const PORT = process.env.PORT || 3000;
 app.get('/healthz', (_req, res) => {
   res.status(200).json({ status: 'ok', service: 'lumi-bot' });
 });
+
+// Lumi Arcade Discord Activities (public; must stay before basicAuth)
+const activities = createActivities({ games: [createPoolGame()] });
+app.use('/activities', activities.router);
 
 /**
  * Simple Basic Auth Middleware
@@ -123,6 +130,7 @@ const commands = {
   [leaveCommand.data.name]: leaveCommand,
   [debugCommand.data.name]: debugCommand,
   [historyCommand.data.name]: historyCommand,
+  [poolCommand.data.name]: poolCommand,
 };
 
 /**
@@ -173,7 +181,7 @@ export { client };
 // Serve static files for dashboard (Protected) - after /interactions so basicAuth doesn't block it
 app.use('/', basicAuth, express.static('public'));
 
-app.listen(PORT, HOST, async () => {
+const server = app.listen(PORT, HOST, async () => {
   console.log(`Listening on http://${HOST}:${PORT}`);
 
   try {
@@ -184,3 +192,5 @@ app.listen(PORT, HOST, async () => {
     console.error('Failed to login to Discord:', err);
   }
 });
+
+activities.attach(server);

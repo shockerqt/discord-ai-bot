@@ -1,0 +1,211 @@
+/* Shared dark-mode design system for Lumi Arcade Activities.
+ * Zero external requests (Discord CSP compatible). */
+
+:root {
+  --bg-0: #0b0e14;
+  --bg-1: #111622;
+  --bg-2: #182032;
+  --surface: rgba(20, 27, 42, 0.86);
+  --surface-strong: rgba(24, 33, 52, 0.96);
+  --border: rgba(148, 163, 184, 0.16);
+  --border-strong: rgba(148, 163, 184, 0.3);
+
+  --text-0: #f8fafc;
+  --text-1: #cbd5e1;
+  --text-2: #8a99b2;
+
+  --accent: #2dd4bf;
+  --accent-soft: rgba(45, 212, 191, 0.16);
+  --accent-glow: rgba(45, 212, 191, 0.42);
+  --amber: #f59e0b;
+  --rose: #fb7185;
+  --emerald: #34d399;
+  --indigo: #818cf8;
+
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 18px;
+  --radius-pill: 999px;
+
+  --shadow-sm: 0 4px 14px rgba(0, 0, 0, 0.32);
+  --shadow-lg: 0 18px 46px rgba(0, 0, 0, 0.55);
+
+  --font-sans: "Outfit", "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: radial-gradient(circle at 50% 0%, #152036 0%, var(--bg-0) 70%);
+  color: var(--text-0);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+  user-select: none;
+}
+
+button,
+input {
+  font-family: inherit;
+  color: inherit;
+}
+
+.la-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-2);
+  color: var(--text-0);
+  font-size: 0.875rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 0.12s ease, background 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.la-btn:hover:not(:disabled) {
+  background: #222e47;
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
+.la-btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.la-btn:focus-visible,
+input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.la-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.la-btn--primary {
+  background: linear-gradient(135deg, #2dd4bf, #14b8a6);
+  color: #04201c;
+  border-color: transparent;
+  box-shadow: 0 6px 20px rgba(45, 212, 191, 0.28);
+}
+
+.la-btn--primary:hover:not(:disabled) {
+  background: linear-gradient(135deg, #5eead4, #2dd4bf);
+  border-color: transparent;
+}
+
+.la-btn--ghost {
+  background: transparent;
+  border-color: var(--border);
+  color: var(--text-1);
+}
+
+.la-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-1);
+}
+
+.la-pill__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-2);
+}
+
+.la-pill--discord .la-pill__dot {
+  background: var(--indigo);
+  box-shadow: 0 0 8px var(--indigo);
+}
+
+.la-pill--local .la-pill__dot {
+  background: var(--emerald);
+  box-shadow: 0 0 8px var(--emerald);
+}
+
+.la-pill--reconnecting .la-pill__dot {
+  background: var(--amber);
+  box-shadow: 0 0 8px var(--amber);
+}
+
+.la-pill--error .la-pill__dot {
+  background: var(--rose);
+}
+
+.la-toast-stack {
+  position: fixed;
+  left: 50%;
+  top: 76px;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+  z-index: 60;
+}
+
+.la-toast {
+  padding: 9px 16px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-strong);
+  box-shadow: var(--shadow-sm);
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--text-0);
+  backdrop-filter: blur(10px);
+  animation: la-toast-in 0.22s ease;
+}
+
+.la-toast--foul {
+  border-color: rgba(251, 113, 133, 0.55);
+  color: #fecdd3;
+}
+
+.la-toast--info {
+  border-color: rgba(45, 212, 191, 0.5);
+  color: #ccfbf1;
+}
+
+@keyframes la-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(-8px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
